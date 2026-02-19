@@ -12,8 +12,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import hudson.Extension;
-import hudson.matrix.MatrixConfiguration;
-import hudson.matrix.MatrixProject;
+import hudson.ExtensionList;
 import hudson.model.Job;
 import hudson.model.ParameterValue;
 import hudson.model.ParametersAction;
@@ -30,7 +29,6 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.jenkins.plugins.lockableresources.LockableResource;
 import org.jenkins.plugins.lockableresources.LockableResourcesManager;
-import org.jenkinsci.plugins.scriptsecurity.sandbox.groovy.SecureGroovyScript;
 import org.kohsuke.accmod.Restricted;
 import org.kohsuke.accmod.restrictions.NoExternalUse;
 
@@ -46,7 +44,9 @@ public class LockableResourcesQueueTaskDispatcher extends QueueTaskDispatcher {
     public CauseOfBlockage canRun(Queue.Item item) {
         // Skip locking for multiple configuration projects,
         // only the child jobs will actually lock resources.
-        if (item.task instanceof MatrixProject) return null;
+        if (item.task.getClass().getName().equals("hudson.matrix.MatrixProject")) {
+            return null;
+        }
 
         Job<?, ?> project = Utils.getProject(item);
         if (project == null) return null;
@@ -55,7 +55,7 @@ public class LockableResourcesQueueTaskDispatcher extends QueueTaskDispatcher {
         if (resources == null
                 || (resources.required.isEmpty()
                         && resources.label.isEmpty()
-                        && resources.getResourceMatchScript() == null)) {
+                        && resources.getResourceMatchScriptText() == null)) {
             return null;
         }
 
@@ -68,7 +68,7 @@ public class LockableResourcesQueueTaskDispatcher extends QueueTaskDispatcher {
 
         LOGGER.finest(project.getName() + " trying to get resources with these details: " + resources);
 
-        if (resourceNumber > 0 || !resources.label.isEmpty() || resources.getResourceMatchScript() != null) {
+        if (resourceNumber > 0 || !resources.label.isEmpty() || resources.getResourceMatchScriptText() != null) {
             Map<String, Object> params = new HashMap<>();
 
             // Inject Build Parameters, if possible and applicable to the "item" type
@@ -94,9 +94,8 @@ public class LockableResourcesQueueTaskDispatcher extends QueueTaskDispatcher {
                 }
             }
 
-            if (item.task instanceof MatrixConfiguration) {
-                MatrixConfiguration matrix = (MatrixConfiguration) item.task;
-                params.putAll(matrix.getCombination());
+            for (var ma : ExtensionList.lookup(Utils.MatrixAssist.class)) {
+                params.putAll(ma.getCombination(project));
             }
 
             final List<LockableResource> selected;
@@ -153,11 +152,11 @@ public class LockableResourcesQueueTaskDispatcher extends QueueTaskDispatcher {
                 if (!this.rscStruct.required.isEmpty()) {
                     return "Waiting for resource instances " + rscStruct.required;
                 } else {
-                    final SecureGroovyScript systemGroovyScript = this.rscStruct.getResourceMatchScript();
+                    final String systemGroovyScript = this.rscStruct.getResourceMatchScriptText();
                     if (systemGroovyScript != null) {
                         // Empty or not... just keep the logic in sync
                         // with tryQueue() in LockableResourcesManager
-                        if (systemGroovyScript.getScript().isEmpty()) {
+                        if (systemGroovyScript.isEmpty()) {
                             return "Waiting for resources identified by custom script (which is empty)";
                         } else {
                             return "Waiting for resources identified by custom script";

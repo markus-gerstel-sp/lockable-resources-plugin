@@ -18,6 +18,7 @@ import hudson.BulkChange;
 import hudson.Extension;
 import hudson.Util;
 import hudson.console.ModelHyperlinkNote;
+import hudson.model.Descriptor;
 import hudson.model.Run;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -40,7 +41,7 @@ import jenkins.model.GlobalConfiguration;
 import jenkins.model.Jenkins;
 import jenkins.util.SystemProperties;
 import net.sf.json.JSONObject;
-import org.apache.commons.lang.StringUtils;
+import org.jenkins.plugins.lockableresources.actions.LockedResourcesBuildAction;
 import org.jenkins.plugins.lockableresources.queue.LockableResourcesStruct;
 import org.jenkins.plugins.lockableresources.queue.QueuedContextStruct;
 import org.jenkins.plugins.lockableresources.util.Constants;
@@ -49,24 +50,26 @@ import org.jenkinsci.plugins.workflow.steps.StepContext;
 import org.kohsuke.accmod.Restricted;
 import org.kohsuke.accmod.restrictions.NoExternalUse;
 import org.kohsuke.stapler.DataBoundSetter;
-import org.kohsuke.stapler.StaplerRequest;
+import org.kohsuke.stapler.StaplerRequest2;
 
 @Extension
 public class LockableResourcesManager extends GlobalConfiguration {
 
     /** Object to synchronized operations over LRM */
-    public static final transient Object syncResources = new Object();
+    public static final Object syncResources = new Object();
 
     private List<LockableResource> resources;
-    private transient Cache<Long, List<LockableResource>> cachedCandidates =
+    private final transient Cache<Long, List<LockableResource>> cachedCandidates =
             CacheBuilder.newBuilder().expireAfterWrite(5, TimeUnit.MINUTES).build();
     private static final Logger LOGGER = Logger.getLogger(LockableResourcesManager.class.getName());
+
+    private boolean allowEmptyOrNullValues;
 
     /**
      * Only used when this lockable resource is tried to be locked by {@link LockStep}, otherwise
      * (freestyle builds) regular Jenkins queue is used.
      */
-    private List<QueuedContextStruct> queuedContexts = new ArrayList<>();
+    private final List<QueuedContextStruct> queuedContexts = new ArrayList<>();
 
     // cache to enable / disable saving lockable-resources state
     private int enableSave = -1;
@@ -75,6 +78,15 @@ public class LockableResourcesManager extends GlobalConfiguration {
             SystemProperties.getInteger(Constants.SYSTEM_PROPERTY_PRINT_BLOCKED_RESOURCE, 2);
     private static final int enabledCausesCount =
             SystemProperties.getInteger(Constants.SYSTEM_PROPERTY_PRINT_QUEUE_INFO, 2);
+
+    @DataBoundSetter
+    public void setAllowEmptyOrNullValues(boolean allowEmptyOrNullValues) {
+        this.allowEmptyOrNullValues = allowEmptyOrNullValues;
+    }
+
+    public boolean isAllowEmptyOrNullValues() {
+        return allowEmptyOrNullValues;
+    }
 
     // ---------------------------------------------------------------------------
     /** C-tor */
@@ -99,16 +111,17 @@ public class LockableResourcesManager extends GlobalConfiguration {
      */
     @Restricted(NoExternalUse.class)
     public List<LockableResource> getReadOnlyResources() {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             return new ArrayList<>(Collections.unmodifiableCollection(this.resources));
         }
     }
 
     // ---------------------------------------------------------------------------
     /** Get declared resources, means only defined in config file (xml or JCaC yaml). */
+    @Restricted(NoExternalUse.class)
     public List<LockableResource> getDeclaredResources() {
         ArrayList<LockableResource> declaredResources = new ArrayList<>();
-        for (LockableResource r : this.getReadOnlyResources()) {
+        for (LockableResource r : this.getResources()) {
             if (!r.isEphemeral() && !r.isNodeResource()) {
                 declaredResources.add(r);
             }
@@ -117,10 +130,10 @@ public class LockableResourcesManager extends GlobalConfiguration {
     }
 
     // ---------------------------------------------------------------------------
-    /** Set all declared resources (do not includes ephemeral and node resources). */
+    /** Set all declared resources (do not include ephemeral and node resources). */
     @DataBoundSetter
     public void setDeclaredResources(List<LockableResource> declaredResources) {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             Map<String, LockableResource> lockedResources = new HashMap<>();
             for (LockableResource r : this.resources) {
                 if (!r.isLocked()) continue;
@@ -156,7 +169,20 @@ public class LockableResourcesManager extends GlobalConfiguration {
                 mergedResources.add(r);
             }
 
+            // Copy reservations and unconfigurable properties from old instances. Clear unconfigurable
+            // properties for new resources: they should be empty anyway for new resources from UI
+            // configuration. For CasC configuration, we ignore those fields, so set them to empty.
+            for (LockableResource newResource : mergedResources) {
+                final LockableResource oldDeclaredResource = fromName(newResource.getName());
+                if (oldDeclaredResource != null) {
+                    newResource.copyUnconfigurableProperties(oldDeclaredResource);
+                } else {
+                    newResource.resetUnconfigurableProperties();
+                }
+            }
+
             this.resources = mergedResources;
+            save();
         }
     }
 
@@ -165,23 +191,9 @@ public class LockableResourcesManager extends GlobalConfiguration {
     @Restricted(NoExternalUse.class)
     public List<LockableResource> getResourcesFromProject(String fullName) {
         List<LockableResource> matching = new ArrayList<>();
-        for (LockableResource r : this.getReadOnlyResources()) {
+        for (LockableResource r : this.getResources()) {
             String rName = r.getQueueItemProject();
             if (rName != null && rName.equals(fullName)) {
-                matching.add(r);
-            }
-        }
-        return matching;
-    }
-
-    // ---------------------------------------------------------------------------
-    /** Get all resources used by build. */
-    @Restricted(NoExternalUse.class)
-    public List<LockableResource> getResourcesFromBuild(Run<?, ?> build) {
-        List<LockableResource> matching = new ArrayList<>();
-        for (LockableResource r : this.getReadOnlyResources()) {
-            Run<?, ?> rBuild = r.getBuild();
-            if (rBuild != null && rBuild == build) {
                 matching.add(r);
             }
         }
@@ -198,9 +210,11 @@ public class LockableResourcesManager extends GlobalConfiguration {
             return false;
         }
 
-        for (LockableResource r : this.getReadOnlyResources()) {
-            if (r != null && r.isValidLabel(label)) {
-                return true;
+        synchronized (syncResources) {
+            for (LockableResource r : this.getResources()) {
+                if (r != null && r.isValidLabel(label)) {
+                    return true;
+                }
             }
         }
 
@@ -230,7 +244,6 @@ public class LockableResourcesManager extends GlobalConfiguration {
     /** Get amount of free resources contained given *label*
      *   This method is deprecated (no where used) and is not tested.
      */
-    @NonNull
     @Restricted(NoExternalUse.class)
     @Deprecated
     @ExcludeFromJacocoGeneratedReport
@@ -272,7 +285,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
     @NonNull
     @Restricted(NoExternalUse.class)
     public List<LockableResource> getResourcesWithLabel(final String label) {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             return _getResourcesWithLabel(label, this.getResources());
         }
     }
@@ -309,7 +322,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
     public List<LockableResource> getResourcesMatchingScript(
             @NonNull SecureGroovyScript script, @CheckForNull Map<String, Object> params) throws ExecutionException {
         List<LockableResource> found = new ArrayList<>();
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             for (LockableResource r : this.resources) {
                 if (r.scriptMatches(script, params)) found.add(r);
             }
@@ -318,7 +331,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
     }
 
     // ---------------------------------------------------------------------------
-    /** Returns resource matched by name. Returns null in case, the resource does not exists. */
+    /** Returns resource matched by name. Returns null in case, the resource does not exist. */
     @CheckForNull
     @Restricted(NoExternalUse.class)
     public LockableResource fromName(@CheckForNull String resourceName) {
@@ -326,8 +339,10 @@ public class LockableResourcesManager extends GlobalConfiguration {
 
         if (resourceName != null) {
 
-            for (LockableResource r : this.getReadOnlyResources()) {
-                if (resourceName.equals(r.getName())) return r;
+            synchronized (syncResources) {
+                for (LockableResource r : this.getResources()) {
+                    if (resourceName.equals(r.getName())) return r;
+                }
             }
         } else {
             LOGGER.warning("Internal failure, fromName is empty or null:" + getStack());
@@ -371,7 +386,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
     /** Checks if given resource exist. */
     @NonNull
     @Restricted(NoExternalUse.class)
-    public boolean resourceExist(@CheckForNull String resourceName) {
+    public Boolean resourceExist(@CheckForNull String resourceName) {
         return this.fromName(resourceName) != null;
     }
 
@@ -430,7 +445,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
      * <p>NOTE for people using LR or LRM methods directly to add some abilities in their pipelines
      * that are not provided by plugin: the `cachedCandidates` is an LRM concept, so if you tell a
      * resource (LR instance) directly to unlock/unreserve, it has no idea to clean itself from this
-     * cache, and may be considered busy in queuing for some time afterwards.
+     * cache, and may be considered busy in queuing for some time afterward.
      */
     public boolean uncacheIfFreeing(LockableResource candidate, boolean unlocking, boolean unreserving) {
         if (candidate.isLocked() && !unlocking) return false;
@@ -450,7 +465,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
         for (Map.Entry<Long, List<LockableResource>> entry : cachedCandidatesMap.entrySet()) {
             Long queueItemId = entry.getKey();
             List<LockableResource> candidates = entry.getValue();
-            if (candidates != null && (candidates.size() == 0 || candidates.contains(candidate))) {
+            if (candidates != null && (candidates.isEmpty() || candidates.contains(candidate))) {
                 cachedCandidates.invalidate(queueItemId);
             }
         }
@@ -480,7 +495,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
             Logger log)
             throws ExecutionException {
         List<LockableResource> selected = new ArrayList<>();
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             if (!checkCurrentResourcesStatus(selected, queueItemProject, queueItemId, log)) {
                 // The project has another buildable item waiting -> bail out
                 log.log(
@@ -490,7 +505,12 @@ public class LockableResourcesManager extends GlobalConfiguration {
                 return null;
             }
 
-            final SecureGroovyScript systemGroovyScript = requiredResources.getResourceMatchScript();
+            final SecureGroovyScript systemGroovyScript;
+            try {
+                systemGroovyScript = requiredResources.getResourceMatchScript();
+            } catch (Descriptor.FormException x) {
+                throw new ExecutionException(x);
+            }
             boolean candidatesByScript = (systemGroovyScript != null);
             List<LockableResource> candidates = requiredResources.required; // default candidates
 
@@ -513,22 +533,12 @@ public class LockableResourcesManager extends GlobalConfiguration {
             }
 
             // if did not get wanted amount or did not get all
-            final int required_amount;
-            if (candidatesByScript && candidates.isEmpty()) {
-                /*
-                 * If the groovy script does not return any candidates, it means nothing is needed, even if a
-                 * higher amount is specified. A valid use case is a Matrix job, when not all configurations
-                 * need resources.
-                 */
-                required_amount = 0;
-            } else {
-                required_amount = number == 0 ? candidates.size() : number;
-            }
+            final int required_amount = getRequiredAmount(number, candidatesByScript, candidates);
 
             if (selected.size() != required_amount) {
                 log.log(
                         Level.FINEST,
-                        "{0} found {1} resource(s) to queue." + "Waiting for correct amount: {2}.",
+                        "{0} found {1} resource(s) to queue. Waiting for correct amount: {2}.",
                         new Object[] {queueItemProject, selected.size(), required_amount});
                 // just to be sure, clean up
                 for (LockableResource x : this.resources) {
@@ -543,6 +553,22 @@ public class LockableResourcesManager extends GlobalConfiguration {
             }
         }
         return selected;
+    }
+
+    // ---------------------------------------------------------------------------
+    /**
+     * Returns the amount of resources required by the task.
+     * If the groovy script does not return any candidates, it means nothing is needed, even if a
+     * higher amount is specified. A valid use case is a Matrix job, when not all configurations need resources.
+     */
+    private static int getRequiredAmount(int number, boolean candidatesByScript, List<LockableResource> candidates) {
+        final int required_amount;
+        if (candidatesByScript && candidates.isEmpty()) {
+            required_amount = 0;
+        } else {
+            required_amount = number == 0 ? candidates.size() : number;
+        }
+        return required_amount;
     }
 
     // ---------------------------------------------------------------------------
@@ -590,25 +616,27 @@ public class LockableResourcesManager extends GlobalConfiguration {
 
     // ---------------------------------------------------------------------------
     /** Try to lock the resource and return true if locked. */
-    public boolean lock(List<LockableResource> resources, Run<?, ?> build) {
+    public boolean lock(List<LockableResource> resourcesToLock, Run<?, ?> build) {
 
-        LOGGER.fine("lock it: " + resources + " for build " + build);
+        LOGGER.fine("lock it: " + resourcesToLock + " for build " + build);
 
         if (build == null) {
-            LOGGER.warning("lock() will fails, because the build does not exits. " + resources);
+            LOGGER.warning("lock() will fails, because the build does not exits. " + resourcesToLock);
             return false; // not locked
         }
 
-        String cause = getCauses(resources);
+        String cause = getCauses(resourcesToLock);
         if (!cause.isEmpty()) {
             LOGGER.warning("lock() for build " + build + " will fails, because " + cause);
             return false; // not locked
         }
 
-        for (LockableResource r : resources) {
+        for (LockableResource r : resourcesToLock) {
             r.unqueue();
             r.setBuild(build);
         }
+
+        LockedResourcesBuildAction.findAndInitAction(build).addUsedResources(getResourcesNames(resourcesToLock));
 
         save();
 
@@ -616,21 +644,23 @@ public class LockableResourcesManager extends GlobalConfiguration {
     }
 
     // ---------------------------------------------------------------------------
-    private void freeResources(List<LockableResource> unlockResources, @Nullable Run<?, ?> build) {
+    private void freeResources(List<LockableResource> unlockResources, Run<?, ?> build) {
 
         LOGGER.fine("free it: " + unlockResources);
 
         // make sure there is a list of resource names to unlock
-        if (unlockResources == null || unlockResources.isEmpty()) {
+        if (unlockResources == null || unlockResources.isEmpty() || build == null) {
             return;
         }
 
         List<LockableResource> toBeRemoved = new ArrayList<>();
+
         for (LockableResource resource : unlockResources) {
             // No more contexts, unlock resource
-            if (build != null && build != resource.getBuild()) {
-                continue; // this happens, when you push the unlock button in LRM page
-            }
+
+            // the resource has been currently unlocked (like by LRM page - button unlock, or by API)
+            if (!build.equals(resource.getBuild())) continue;
+
             resource.unqueue();
             resource.setBuild(null);
             uncacheIfFreeing(resource, true, false);
@@ -640,43 +670,52 @@ public class LockableResourcesManager extends GlobalConfiguration {
                 toBeRemoved.add(resource);
             }
         }
+
+        LockedResourcesBuildAction.findAndInitAction(build).removeUsedResources(getResourcesNames(unlockResources));
+
         // remove all ephemeral resources
         removeResources(toBeRemoved);
     }
 
-    // ---------------------------------------------------------------------------
-    @Deprecated
-    @ExcludeFromJacocoGeneratedReport
-    public void unlock(List<LockableResource> resourcesToUnLock, @Nullable Run<?, ?> build) {
-        List<String> resourceNamesToUnLock = LockableResourcesManager.getResourcesNames(resourcesToUnLock);
-        this.unlockNames(resourceNamesToUnLock, build);
+    public void unlockBuild(@Nullable Run<?, ?> build) {
+
+        if (build == null) {
+            return;
+        }
+
+        List<String> resourcesInUse =
+                LockedResourcesBuildAction.findAndInitAction(build).getCurrentUsedResourceNames();
+
+        if (resourcesInUse.isEmpty()) {
+            return;
+        }
+        unlockNames(resourcesInUse, build);
     }
 
     // ---------------------------------------------------------------------------
-    @Deprecated
-    @ExcludeFromJacocoGeneratedReport
-    public void unlock(
-            @Nullable List<LockableResource> resourcesToUnLock, @Nullable Run<?, ?> build, boolean inversePrecedence) {
-        unlock(resourcesToUnLock, build);
-    }
-
-    @Deprecated
-    @ExcludeFromJacocoGeneratedReport
-    public void unlockNames(
-            @Nullable List<String> resourceNamesToUnLock, @Nullable Run<?, ?> build, boolean inversePrecedence) {
-        this.unlockNames(resourceNamesToUnLock, build);
-    }
-    // ---------------------------------------------------------------------------
-    @SuppressFBWarnings(value = "REC_CATCH_EXCEPTION", justification = "not sure which exceptions might be catch.")
-    public void unlockNames(@Nullable List<String> resourceNamesToUnLock, @Nullable Run<?, ?> build) {
+    public void unlockNames(@Nullable List<String> resourceNamesToUnLock, Run<?, ?> build) {
 
         // make sure there is a list of resource names to unlock
         if (resourceNamesToUnLock == null || resourceNamesToUnLock.isEmpty()) {
             return;
         }
+        synchronized (syncResources) {
+            unlockResources(this.fromNames(resourceNamesToUnLock), build);
+        }
+    }
 
-        synchronized (this.syncResources) {
-            this.freeResources(this.fromNames(resourceNamesToUnLock), build);
+    // ---------------------------------------------------------------------------
+    public void unlockResources(List<LockableResource> resourcesToUnLock) {
+        unlockResources(resourcesToUnLock, resourcesToUnLock.get(0).getBuild());
+    }
+
+    // ---------------------------------------------------------------------------
+    public void unlockResources(List<LockableResource> resourcesToUnLock, Run<?, ?> build) {
+        if (resourcesToUnLock == null || resourcesToUnLock.isEmpty()) {
+            return;
+        }
+        synchronized (syncResources) {
+            this.freeResources(resourcesToUnLock, build);
 
             while (proceedNextContext()) {
                 // process as many contexts as possible
@@ -702,7 +741,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
 
         Run<?, ?> build = nextContext.getBuild();
         if (build == null) {
-            // this shall never happens
+            // this shall never happen
             // skip this context, as the build cannot be retrieved (maybe it was deleted while
             // running?)
             LOGGER.warning("Skip this context, as the build cannot be retrieved");
@@ -710,7 +749,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
         }
         boolean locked = this.lock(requiredResourceForNextContext, build);
         if (!locked) {
-            // defensive line, shall never happens
+            // defensive line, shall never happen
             LOGGER.warning("Can not lock resources: " + requiredResourceForNextContext);
             // to eliminate possible endless loop
             return false;
@@ -725,6 +764,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
         this.unqueueContext(nextContext.getContext());
 
         // continue with next context
+        LOGGER.fine("Continue with next context: " + nextContext);
         LockStepExecution.proceed(
                 resourcesToLock,
                 nextContext.getContext(),
@@ -750,7 +790,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
     /** Returns names (IDs) off all existing resources (inclusive ephemeral) */
     @Restricted(NoExternalUse.class)
     public List<String> getAllResourcesNames() {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             return getResourcesNames(this.resources);
         }
     }
@@ -806,7 +846,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
     /** Returns current queue */
     @Restricted(NoExternalUse.class) // used by jelly
     public List<QueuedContextStruct> getCurrentQueuedContext() {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             return Collections.unmodifiableList(this.queuedContexts);
         }
     }
@@ -867,7 +907,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
             LOGGER.warning("Internal failure: We will add wrong resource: '" + resource + "' " + getStack());
             return false;
         }
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             if (this.resourceExist(resource.getName())) {
                 LOGGER.finest("We will add existing resource: " + resource + getStack());
                 return false;
@@ -887,7 +927,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
      * explicit scripted action, decides to release the resource).
      */
     public boolean reserve(List<LockableResource> resources, String userName) {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             for (LockableResource r : resources) {
                 if (!r.isFree()) {
                     return false;
@@ -908,13 +948,12 @@ public class LockableResourcesManager extends GlobalConfiguration {
      * scripted action, later decides to release the resource).
      */
     public boolean steal(List<LockableResource> resources, String userName) {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             for (LockableResource r : resources) {
                 r.setReservedBy(userName);
                 r.setStolen();
             }
-            unlock(resources, null, false);
-            // unlock() nulls resource.reservedTimestamp via resource.setBuild(null), so set it afterwards
+            unlockResources(resources);
             Date date = new Date();
             for (LockableResource r : resources) {
                 r.setReservedTimestamp(date);
@@ -931,12 +970,14 @@ public class LockableResourcesManager extends GlobalConfiguration {
      * release the resource).
      */
     public void reassign(List<LockableResource> resources, String userName) {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
+            Date date = new Date();
             for (LockableResource r : resources) {
                 if (!r.isFree()) {
                     r.unReserve();
                 }
                 r.setReservedBy(userName);
+                r.setReservedTimestamp(date);
             }
             save();
         }
@@ -952,14 +993,13 @@ public class LockableResourcesManager extends GlobalConfiguration {
     }
 
     // ---------------------------------------------------------------------------
-    @SuppressFBWarnings(value = "REC_CATCH_EXCEPTION", justification = "not sure which exceptions might be catch.")
     public void unreserve(List<LockableResource> resources) {
         // make sure there is a list of resources to unreserve
         if (resources == null || resources.isEmpty()) {
             return;
         }
 
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             LOGGER.fine("unreserve " + resources);
             unreserveResources(resources);
 
@@ -978,7 +1018,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
 
     // ---------------------------------------------------------------------------
     public void reset(List<LockableResource> resources) {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             for (LockableResource r : resources) {
                 uncacheIfFreeing(r, true, true);
                 r.reset();
@@ -989,17 +1029,17 @@ public class LockableResourcesManager extends GlobalConfiguration {
 
     // ---------------------------------------------------------------------------
     /**
-     * Make the lockable resource re-usable and notify the queue(s), if any WARNING: Do not use this
+     * Make the lockable resource reusable and notify the queue(s), if any WARNING: Do not use this
      * from inside the lock step closure which originally locked this resource, to avoid nasty
      * surprises! Namely, this *might* let a second consumer use the resource quickly, but when the
      * original closure ends and unlocks again that resource, a third consumer might then effectively
      * hijack it from the second one.
      */
     public void recycle(List<LockableResource> resources) {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             // Not calling reset() because that also un-queues the resource
             // and we want to proclaim it is usable (if anyone is waiting)
-            this.unlock(resources, null);
+            this.unlockResources(resources);
             this.unreserve(resources);
         }
     }
@@ -1008,13 +1048,12 @@ public class LockableResourcesManager extends GlobalConfiguration {
     /** Change the order (position) of the given item in the queue*/
     @Restricted(NoExternalUse.class) // used by jelly
     public void changeQueueOrder(final String queueId, final int newPosition) throws IOException {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             if (newPosition < 0 || newPosition >= this.queuedContexts.size()) {
                 throw new IOException(
                         Messages.error_queuePositionOutOfRange(newPosition + 1, this.queuedContexts.size()));
             }
 
-            QueuedContextStruct queueItem = null;
             int oldIndex = -1;
             for (int i = 0; i < this.queuedContexts.size(); i++) {
                 QueuedContextStruct entry = this.queuedContexts.get(i);
@@ -1035,31 +1074,14 @@ public class LockableResourcesManager extends GlobalConfiguration {
 
     // ---------------------------------------------------------------------------
     @Override
-    public boolean configure(StaplerRequest req, JSONObject json) {
-        synchronized (this.syncResources) {
-            final List<LockableResource> oldDeclaredResources = new ArrayList<>(getDeclaredResources());
-
+    public boolean configure(StaplerRequest2 req, JSONObject json) {
+        synchronized (syncResources) {
             try (BulkChange bc = new BulkChange(this)) {
-                // reset resources to default which are not currently locked
-                this.resources.removeIf(resource -> !resource.isLocked());
                 req.bindJSON(this, json);
                 bc.commit();
             } catch (IOException exception) {
                 LOGGER.log(Level.WARNING, "Exception occurred while committing bulkchange operation.", exception);
                 return false;
-            }
-
-            // Copy unconfigurable properties from old instances
-            boolean updated = false;
-            for (LockableResource oldDeclaredResource : oldDeclaredResources) {
-                final LockableResource updatedResource = fromName(oldDeclaredResource.getName());
-                if (updatedResource != null) {
-                    updatedResource.copyUnconfigurableProperties(oldDeclaredResource);
-                    updated = true;
-                }
-            }
-            if (updated) {
-                save();
             }
         }
         return true;
@@ -1071,14 +1093,9 @@ public class LockableResourcesManager extends GlobalConfiguration {
     }
 
     // ---------------------------------------------------------------------------
-    public List<LockableResource> getAvailableResources(final QueuedContextStruct entry) {
-        return this.getAvailableResources(entry.getResources(), entry.getLogger(), null);
-    }
-
-    // ---------------------------------------------------------------------------
     /** Function removes all given resources */
     public void removeResources(List<LockableResource> toBeRemoved) {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             this.resources.removeAll(toBeRemoved);
         }
     }
@@ -1099,14 +1116,13 @@ public class LockableResourcesManager extends GlobalConfiguration {
         for (LockableResourcesStruct requiredResources : requiredResourcesList) {
             List<LockableResource> available = new ArrayList<>();
             // filter by labels
-            if (!StringUtils.isBlank(requiredResources.label)) {
+            if (requiredResources.label != null && !requiredResources.label.isBlank()) {
                 // get required amount first
                 int requiredAmount = 0;
                 if (requiredResources.requiredNumber != null) {
                     try {
                         requiredAmount = Integer.parseInt(requiredResources.requiredNumber);
-                    } catch (NumberFormatException e) {
-                        requiredAmount = 0;
+                    } catch (NumberFormatException ignored) {
                     }
                 }
 
@@ -1197,7 +1213,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
         if (candidates.size() < amount) {
             printLogs(
                     "Found "
-                            + found.size()
+                            + candidates.size()
                             + " possible resource(s). Waiting for correct amount: "
                             + amount
                             + "."
@@ -1321,7 +1337,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
             String variableName,
             boolean inversePrecedence,
             int priority) {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             for (QueuedContextStruct entry : this.queuedContexts) {
                 if (entry.getContext() == context) {
                     LOGGER.warning("queueContext, duplicated, " + requiredResources);
@@ -1333,15 +1349,11 @@ public class LockableResourcesManager extends GlobalConfiguration {
             QueuedContextStruct newQueueItem =
                     new QueuedContextStruct(context, requiredResources, resourceDescription, variableName, priority);
 
-            if (inversePrecedence && priority == 0) {
-                queueIndex = 0;
-            } else {
+            if (!inversePrecedence || priority != 0) {
                 queueIndex = this.queuedContexts.size() - 1;
-                // LOGGER.info("newQueueItem " + newQueueItem.toString());
                 for (; queueIndex >= 0; queueIndex--) {
                     QueuedContextStruct entry = this.queuedContexts.get(queueIndex);
                     final int rc = entry.compare(newQueueItem);
-                    // LOGGER.info("compare " + rc + " " + entry.toString());
                     if (rc > 0) {
                         continue;
                     }
@@ -1362,7 +1374,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
 
     // ---------------------------------------------------------------------------
     public boolean unqueueContext(StepContext context) {
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             for (Iterator<QueuedContextStruct> iter = this.queuedContexts.listIterator(); iter.hasNext(); ) {
                 if (iter.next().getContext() == context) {
                     iter.remove();
@@ -1389,7 +1401,7 @@ public class LockableResourcesManager extends GlobalConfiguration {
 
         if (enableSave == 0) return; // saving is disabled
 
-        synchronized (this.syncResources) {
+        synchronized (syncResources) {
             if (BulkChange.contains(this)) return;
 
             try {

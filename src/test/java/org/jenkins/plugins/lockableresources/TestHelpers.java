@@ -19,8 +19,8 @@ import net.sf.json.JSONArray;
 import net.sf.json.JSONObject;
 import org.jenkins.plugins.lockableresources.actions.LockableResourcesRootAction;
 import org.jvnet.hudson.test.JenkinsRule;
-import org.kohsuke.stapler.StaplerRequest;
-import org.kohsuke.stapler.StaplerResponse;
+import org.kohsuke.stapler.StaplerRequest2;
+import org.kohsuke.stapler.StaplerResponse2;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
@@ -32,12 +32,12 @@ public final class TestHelpers {
     private static final int MAX_WAIT = 5000;
 
     @Mock
-    private StaplerRequest req;
+    private StaplerRequest2 req;
 
     @Mock
-    private StaplerResponse rsp;
+    private StaplerResponse2 rsp;
 
-    private AutoCloseable mocks;
+    private final AutoCloseable mocks;
 
     // Utility class
     public TestHelpers() {
@@ -83,7 +83,7 @@ public final class TestHelpers {
         return rule.getJSON("plugin/lockable-resources/api/json").getJSONObject();
     }
 
-    /** SImulate the click on the button in the LRM page
+    /** Simulate the click on the button in the LRM page
      *  note: Currently does not click on the button. Just simulate the doAction (stapler request)
      *  on the given resource.
      *  We shall provide some better solution like selenium tests. But for now it is fine.

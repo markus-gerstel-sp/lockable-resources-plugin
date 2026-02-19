@@ -12,12 +12,14 @@ import edu.umd.cs.findbugs.annotations.CheckForNull;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import hudson.Extension;
 import hudson.model.Api;
+import hudson.model.Descriptor;
 import hudson.model.RootAction;
 import hudson.model.Run;
 import hudson.security.AccessDeniedException3;
 import hudson.security.Permission;
 import hudson.security.PermissionGroup;
 import hudson.security.PermissionScope;
+import jakarta.servlet.ServletException;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -26,7 +28,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.logging.Logger;
-import javax.servlet.ServletException;
 import jenkins.model.Jenkins;
 import org.jenkins.plugins.lockableresources.LockableResource;
 import org.jenkins.plugins.lockableresources.LockableResourcesManager;
@@ -36,8 +37,8 @@ import org.jenkins.plugins.lockableresources.queue.QueuedContextStruct;
 import org.jenkinsci.plugins.scriptsecurity.sandbox.groovy.SecureGroovyScript;
 import org.kohsuke.accmod.Restricted;
 import org.kohsuke.accmod.restrictions.NoExternalUse;
-import org.kohsuke.stapler.StaplerRequest;
-import org.kohsuke.stapler.StaplerResponse;
+import org.kohsuke.stapler.StaplerRequest2;
+import org.kohsuke.stapler.StaplerResponse2;
 import org.kohsuke.stapler.export.Exported;
 import org.kohsuke.stapler.export.ExportedBean;
 import org.kohsuke.stapler.interceptor.RequirePOST;
@@ -52,31 +53,31 @@ public class LockableResourcesRootAction implements RootAction {
             LockableResourcesManager.class, Messages._LockableResourcesRootAction_PermissionGroup());
     public static final Permission UNLOCK = new Permission(
             PERMISSIONS_GROUP,
-            Messages.LockableResourcesRootAction_UnlockPermission(),
+            "Unlock",
             Messages._LockableResourcesRootAction_UnlockPermission_Description(),
             Jenkins.ADMINISTER,
             PermissionScope.JENKINS);
     public static final Permission RESERVE = new Permission(
             PERMISSIONS_GROUP,
-            Messages.LockableResourcesRootAction_ReservePermission(),
+            "Reserve",
             Messages._LockableResourcesRootAction_ReservePermission_Description(),
             Jenkins.ADMINISTER,
             PermissionScope.JENKINS);
     public static final Permission STEAL = new Permission(
             PERMISSIONS_GROUP,
-            Messages.LockableResourcesRootAction_StealPermission(),
+            "Steal",
             Messages._LockableResourcesRootAction_StealPermission_Description(),
             Jenkins.ADMINISTER,
             PermissionScope.JENKINS);
     public static final Permission VIEW = new Permission(
             PERMISSIONS_GROUP,
-            Messages.LockableResourcesRootAction_ViewPermission(),
+            "View",
             Messages._LockableResourcesRootAction_ViewPermission_Description(),
             Jenkins.ADMINISTER,
             PermissionScope.JENKINS);
     public static final Permission QUEUE = new Permission(
             PERMISSIONS_GROUP,
-            Messages.LockableResourcesRootAction_QueueChangeOrderPermission(),
+            "Queue",
             Messages._LockableResourcesRootAction_QueueChangeOrderPermission_Description(),
             Jenkins.ADMINISTER,
             PermissionScope.JENKINS);
@@ -297,7 +298,7 @@ public class LockableResourcesRootAction implements RootAction {
 
     // ---------------------------------------------------------------------------
     @Restricted(NoExternalUse.class) // used by jelly
-    public Queue getQueue() {
+    public Queue getQueue() throws Descriptor.FormException {
         List<QueuedContextStruct> currentQueueContext =
                 List.copyOf(LockableResourcesManager.get().getCurrentQueuedContext());
         Queue queue = new Queue();
@@ -325,7 +326,8 @@ public class LockableResourcesRootAction implements RootAction {
 
         // -------------------------------------------------------------------------
         @Restricted(NoExternalUse.class) // used by jelly
-        public void add(final LockableResourcesStruct resourceStruct, final QueuedContextStruct context) {
+        public void add(final LockableResourcesStruct resourceStruct, final QueuedContextStruct context)
+                throws Descriptor.FormException {
             QueueStruct queueStruct = new QueueStruct(resourceStruct, context);
             queue.add(queueStruct);
             if (resourceStruct.queuedAt == 0) {
@@ -362,7 +364,8 @@ public class LockableResourcesRootAction implements RootAction {
             String id = null;
             Run<?, ?> build;
 
-            public QueueStruct(final LockableResourcesStruct resourceStruct, final QueuedContextStruct context) {
+            public QueueStruct(final LockableResourcesStruct resourceStruct, final QueuedContextStruct context)
+                    throws Descriptor.FormException {
                 this.requiredResources = resourceStruct.required;
                 this.requiredLabel = resourceStruct.label;
                 this.requiredNumber = resourceStruct.requiredNumber;
@@ -513,7 +516,7 @@ public class LockableResourcesRootAction implements RootAction {
 
     // ---------------------------------------------------------------------------
     @RequirePOST
-    public void doUnlock(StaplerRequest req, StaplerResponse rsp) throws IOException, ServletException {
+    public void doUnlock(StaplerRequest2 req, StaplerResponse2 rsp) throws IOException, ServletException {
         Jenkins.get().checkPermission(UNLOCK);
 
         List<LockableResource> resources = this.getResourcesFromRequest(req, rsp);
@@ -521,14 +524,14 @@ public class LockableResourcesRootAction implements RootAction {
             return;
         }
 
-        LockableResourcesManager.get().unlock(resources, null);
+        LockableResourcesManager.get().unlockResources(resources);
 
         rsp.forwardToPreviousPage(req);
     }
 
     // ---------------------------------------------------------------------------
     @RequirePOST
-    public void doReserve(StaplerRequest req, StaplerResponse rsp) throws IOException, ServletException {
+    public void doReserve(StaplerRequest2 req, StaplerResponse2 rsp) throws IOException, ServletException {
         Jenkins.get().checkPermission(RESERVE);
 
         List<LockableResource> resources = this.getResourcesFromRequest(req, rsp);
@@ -550,7 +553,7 @@ public class LockableResourcesRootAction implements RootAction {
 
     // ---------------------------------------------------------------------------
     @RequirePOST
-    public void doSteal(StaplerRequest req, StaplerResponse rsp) throws IOException, ServletException {
+    public void doSteal(StaplerRequest2 req, StaplerResponse2 rsp) throws IOException, ServletException {
         Jenkins.get().checkPermission(STEAL);
 
         List<LockableResource> resources = this.getResourcesFromRequest(req, rsp);
@@ -568,7 +571,7 @@ public class LockableResourcesRootAction implements RootAction {
 
     // ---------------------------------------------------------------------------
     @RequirePOST
-    public void doReassign(StaplerRequest req, StaplerResponse rsp) throws IOException, ServletException {
+    public void doReassign(StaplerRequest2 req, StaplerResponse2 rsp) throws IOException, ServletException {
         Jenkins.get().checkPermission(STEAL);
 
         String userName = getUserName();
@@ -600,7 +603,7 @@ public class LockableResourcesRootAction implements RootAction {
 
     // ---------------------------------------------------------------------------
     @RequirePOST
-    public void doUnreserve(StaplerRequest req, StaplerResponse rsp) throws IOException, ServletException {
+    public void doUnreserve(StaplerRequest2 req, StaplerResponse2 rsp) throws IOException, ServletException {
         Jenkins.get().checkPermission(RESERVE);
 
         List<LockableResource> resources = this.getResourcesFromRequest(req, rsp);
@@ -623,7 +626,7 @@ public class LockableResourcesRootAction implements RootAction {
 
     // ---------------------------------------------------------------------------
     @RequirePOST
-    public void doReset(StaplerRequest req, StaplerResponse rsp) throws IOException, ServletException {
+    public void doReset(StaplerRequest2 req, StaplerResponse2 rsp) throws IOException, ServletException {
         Jenkins.get().checkPermission(UNLOCK);
         // Should this also be permitted by "STEAL"?..
 
@@ -639,7 +642,7 @@ public class LockableResourcesRootAction implements RootAction {
 
     // ---------------------------------------------------------------------------
     @RequirePOST
-    public void doSaveNote(final StaplerRequest req, final StaplerResponse rsp) throws IOException, ServletException {
+    public void doSaveNote(final StaplerRequest2 req, final StaplerResponse2 rsp) throws IOException, ServletException {
         Jenkins.get().checkPermission(RESERVE);
 
         String resourceName = req.getParameter("resource");
@@ -666,7 +669,7 @@ public class LockableResourcesRootAction implements RootAction {
     /** Change queue order (item position) */
     @Restricted(NoExternalUse.class) // used by jelly
     @RequirePOST
-    public void doChangeQueueOrder(final StaplerRequest req, final StaplerResponse rsp)
+    public void doChangeQueueOrder(final StaplerRequest2 req, final StaplerResponse2 rsp)
             throws IOException, ServletException {
         Jenkins.get().checkPermission(QUEUE);
 
@@ -694,7 +697,7 @@ public class LockableResourcesRootAction implements RootAction {
     }
 
     // ---------------------------------------------------------------------------
-    private List<LockableResource> getResourcesFromRequest(final StaplerRequest req, final StaplerResponse rsp)
+    private List<LockableResource> getResourcesFromRequest(final StaplerRequest2 req, final StaplerResponse2 rsp)
             throws IOException, ServletException {
         // todo, when you try to improve the API to use multiple resources (a list instead of single
         // one)

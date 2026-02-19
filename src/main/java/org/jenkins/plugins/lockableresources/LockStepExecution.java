@@ -41,65 +41,95 @@ public class LockStepExecution extends AbstractStepExecutionImpl implements Seri
 
     @Override
     public boolean start() throws Exception {
-        step.validate();
-
-        // normally it might raise a exception, but we check it in the function .validate()
+        // normally it might raise an exception, but we check it in the function .validate()
         // therefore we can skip the try-catch here.
         ResourceSelectStrategy resourceSelectStrategy =
                 ResourceSelectStrategy.valueOf(step.resourceSelectStrategy.toUpperCase(Locale.ENGLISH));
 
-        getContext().get(FlowNode.class).addAction(new PauseAction("Lock"));
         PrintStream logger = getContext().get(TaskListener.class).getLogger();
 
         Run<?, ?> run = getContext().get(Run.class);
-        LockableResourcesManager.printLogs("Trying to acquire lock on [" + step + "]", Level.FINE, LOGGER, logger);
 
         List<LockableResourcesStruct> resourceHolderList = new ArrayList<>();
 
+        List<LockableResource> available;
+        LinkedHashMap<String, List<LockableResourceProperty>> lockedResources = new LinkedHashMap<>();
         LockableResourcesManager lrm = LockableResourcesManager.get();
-        List<LockableResource> available = null;
-        LinkedHashMap<String, List<LockableResourceProperty>> resourceNames = new LinkedHashMap<>();
-        synchronized (lrm.syncResources) {
-            for (LockStepResource resource : step.getResources()) {
-                List<String> resources = new ArrayList<>();
-                if (resource.resource != null) {
-                    if (lrm.createResource(resource.resource)) {
-                        LockableResourcesManager.printLogs(
-                                "Resource [" + resource.resource + "] did not exist. Created.",
-                                Level.FINE,
-                                LOGGER,
-                                logger);
+        synchronized (LockableResourcesManager.syncResources) {
+            step.validate(lrm.isAllowEmptyOrNullValues());
+
+            LockableResourcesManager.printLogs("Trying to acquire lock on [" + step + "]", Level.FINE, LOGGER, logger);
+
+            getContext().get(FlowNode.class).addAction(new PauseAction("Lock"));
+
+            if (!lrm.isAllowEmptyOrNullValues() || acquireLock()) {
+                List<String> resourceNames = new ArrayList<>();
+                for (LockStepResource resource : step.getResources()) {
+                    List<String> resources = new ArrayList<>();
+                    if (resource.resource != null) {
+                        if (lrm.createResource(resource.resource)) {
+                            LockableResourcesManager.printLogs(
+                                    "Resource [" + resource.resource + "] did not exist. Created.",
+                                    Level.FINE,
+                                    LOGGER,
+                                    logger);
+                        }
+                        resources.add(resource.resource);
+                        resourceNames.addAll(resources);
+                    } else {
+                        resourceNames.add("N/A");
                     }
-                    resources.add(resource.resource);
+                    resourceHolderList.add(new LockableResourcesStruct(resources, resource.label, resource.quantity));
                 }
-                resourceHolderList.add(new LockableResourcesStruct(resources, resource.label, resource.quantity));
+                LockedResourcesBuildAction.addLog(run, resourceNames, "try", step.toString());
+                // determine if there are enough resources available to proceed
+                available = lrm.getAvailableResources(resourceHolderList, logger, resourceSelectStrategy);
+                if (available == null || available.isEmpty()) {
+                    LOGGER.fine("No available resources: " + available);
+                    onLockFailed(logger, resourceHolderList);
+                    return false;
+                }
+
+                if (!lrm.lock(available, run)) {
+                    // this here is very defensive code, and you will probably never hit it. (hopefully)
+                    LOGGER.warning("Internal program error: Can not lock resources: " + available);
+                    onLockFailed(logger, resourceHolderList);
+                    return true;
+                }
+
+                // since LockableResource contains transient variables, they cannot be correctly serialized
+                // hence we use their unique resource names and properties
+                for (LockableResource resource : available) {
+                    lockedResources.put(resource.getName(), resource.getProperties());
+                }
             }
 
-            // determine if there are enough resources available to proceed
-            available = lrm.getAvailableResources(resourceHolderList, logger, resourceSelectStrategy);
-            if (available == null || available.isEmpty()) {
-                LOGGER.fine("No available resources: " + available);
-                onLockFailed(logger, resourceHolderList);
-                return false;
-            }
-
-            final boolean lockFailed = (lrm.lock(available, run) == false);
-
-            if (lockFailed) {
-                // this here is very defensive code, and you will probably never hit it. (hopefully)
-                LOGGER.warning("Internal program error: Can not lock resources: " + available);
-                onLockFailed(logger, resourceHolderList);
-                return true;
-            }
-
-            // since LockableResource contains transient variables, they cannot be correctly serialized
-            // hence we use their unique resource names and properties
-            for (LockableResource resource : available) {
-                resourceNames.put(resource.getName(), resource.getProperties());
-            }
+            LockStepExecution.proceed(lockedResources, getContext(), step.toString(), step.variable);
         }
-        LockStepExecution.proceed(resourceNames, getContext(), step.toString(), step.variable);
 
+        return false;
+    }
+
+    // ---------------------------------------------------------------------------
+    /**
+     * Checks if a lock can be acquired based on the step's properties: label, resource, and extra.
+     * To acquire a lock, at least one of these properties must be non-null and non-empty.
+     */
+    private boolean acquireLock() {
+        if (step.label != null) {
+            return true;
+        }
+        if (step.resource != null) {
+            return true;
+        }
+        if (step.extra != null && !step.extra.isEmpty()) {
+            return true;
+        }
+        LOGGER.warning("No lock will be acquired. Either the label, resource or extra is null or empty.");
+        LOGGER.warning("Step: " + step);
+        LOGGER.warning("Label: " + step.label);
+        LOGGER.warning("Resource: " + step.resource);
+        LOGGER.warning("Extra: " + step.extra);
         return false;
     }
 
@@ -152,8 +182,8 @@ public class LockStepExecution extends AbstractStepExecutionImpl implements Seri
             String resourceDescription,
             final String variable) {
         Run<?, ?> build;
-        FlowNode node = null;
-        PrintStream logger = null;
+        FlowNode node;
+        PrintStream logger;
         try {
             build = context.get(Run.class);
             node = context.get(FlowNode.class);
@@ -166,11 +196,12 @@ public class LockStepExecution extends AbstractStepExecutionImpl implements Seri
         }
 
         try {
-
-            LockedResourcesBuildAction.updateAction(build, new ArrayList<>(lockedResources.keySet()));
+            List<String> resourceNames = new ArrayList<>(lockedResources.keySet());
+            final String resourceNamesAsString = String.join(",", lockedResources.keySet());
+            LockedResourcesBuildAction.addLog(build, resourceNames, "acquired", resourceDescription);
             PauseAction.endCurrentPause(node);
-            BodyInvoker bodyInvoker = context.newBodyInvoker()
-                    .withCallback(new Callback(new ArrayList<>(lockedResources.keySet()), resourceDescription));
+            BodyInvoker bodyInvoker =
+                    context.newBodyInvoker().withCallback(new Callback(resourceNames, resourceDescription));
             if (variable != null && !variable.isEmpty()) {
                 // set the variable for the duration of the block
                 bodyInvoker.withContext(
@@ -180,8 +211,7 @@ public class LockStepExecution extends AbstractStepExecutionImpl implements Seri
                             @Override
                             public void expand(@NonNull EnvVars env) {
                                 final LinkedHashMap<String, String> variables = new LinkedHashMap<>();
-                                final String resourceNames = String.join(",", lockedResources.keySet());
-                                variables.put(variable, resourceNames);
+                                variables.put(variable, resourceNamesAsString);
                                 int index = 0;
                                 for (Entry<String, List<LockableResourceProperty>> lockResourceEntry :
                                         lockedResources.entrySet()) {
@@ -222,9 +252,11 @@ public class LockStepExecution extends AbstractStepExecutionImpl implements Seri
 
         @Override
         protected void finished(StepContext context) throws Exception {
-            LockableResourcesManager.get().unlockNames(this.resourceNames, context.get(Run.class));
+            Run<?, ?> build = context.get(Run.class);
+            LockedResourcesBuildAction.addLog(build, this.resourceNames, "released", this.resourceDescription);
+            LockableResourcesManager.get().unlockNames(this.resourceNames, build);
             LockableResourcesManager.printLogs(
-                    "Lock released on resource [" + resourceDescription + "]",
+                    "Lock released on resource [" + this.resourceDescription + "]",
                     Level.FINE,
                     LOGGER,
                     context.get(TaskListener.class).getLogger());

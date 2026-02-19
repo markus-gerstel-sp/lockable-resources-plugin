@@ -10,7 +10,6 @@ package org.jenkins.plugins.lockableresources.queue;
 
 import edu.umd.cs.findbugs.annotations.NonNull;
 import hudson.Extension;
-import hudson.matrix.MatrixBuild;
 import hudson.model.AbstractBuild;
 import hudson.model.Job;
 import hudson.model.Run;
@@ -24,7 +23,6 @@ import java.util.stream.Collectors;
 import org.jenkins.plugins.lockableresources.LockableResource;
 import org.jenkins.plugins.lockableresources.LockableResourceProperty;
 import org.jenkins.plugins.lockableresources.LockableResourcesManager;
-import org.jenkins.plugins.lockableresources.actions.LockedResourcesBuildAction;
 import org.jenkins.plugins.lockableresources.actions.ResourceVariableNameAction;
 
 @Extension
@@ -37,26 +35,29 @@ public class LockRunListener extends RunListener<Run<?, ?>> {
     public void onStarted(Run<?, ?> build, TaskListener listener) {
         // Skip locking for multiple configuration projects,
         // only the child jobs will actually lock resources.
-        if (build instanceof MatrixBuild) return;
+        if (build.getClass().getName().equals("hudson.matrix.MatrixBuild")) {
+            return;
+        }
 
         if (build instanceof AbstractBuild) {
             LockableResourcesManager lrm = LockableResourcesManager.get();
             synchronized (lrm.syncResources) {
                 Job<?, ?> proj = Utils.getProject(build);
                 List<LockableResource> required = new ArrayList<>();
+
                 LockableResourcesStruct resources = Utils.requiredResources(proj);
 
                 if (resources != null) {
                     if (resources.requiredNumber != null
                             || !resources.label.isEmpty()
-                            || resources.getResourceMatchScript() != null) {
+                            || resources.getResourceMatchScriptText() != null) {
                         required.addAll(lrm.getResourcesFromProject(proj.getFullName()));
                     } else {
                         required.addAll(resources.required);
                     }
 
                     if (lrm.lock(required, build)) {
-                        build.addAction(LockedResourcesBuildAction.fromResources(required));
+                        // build.addAction(LockedResourcesBuildAction.fromResources(required));
                         listener.getLogger().printf("%s acquired lock on %s%n", LOG_PREFIX, required);
                         LOGGER.info(build.getFullDisplayName() + " acquired lock on " + required);
                         if (resources.requiredVar != null) {
@@ -96,38 +97,21 @@ public class LockRunListener extends RunListener<Run<?, ?>> {
     public void onCompleted(Run<?, ?> build, @NonNull TaskListener listener) {
         // Skip unlocking for multiple configuration projects,
         // only the child jobs will actually unlock resources.
-        if (build instanceof MatrixBuild) return;
-
-        LockableResourcesManager lrm = LockableResourcesManager.get();
-        synchronized (lrm.syncResources) {
-            // obviously project name cannot be obtained here
-            List<LockableResource> required = lrm.getResourcesFromBuild(build);
-            if (!required.isEmpty()) {
-                lrm.unlock(required, build);
-                listener.getLogger().printf("%s released lock on %s%n", LOG_PREFIX, required);
-                LOGGER.info(build.getFullDisplayName()
-                        + " released lock on "
-                        + required
-                        + ", because the build has been finished.");
-            }
+        if (build.getClass().getName().equals("hudson.matrix.MatrixBuild")) {
+            return;
         }
+        LOGGER.info(build.getFullDisplayName());
+        LockableResourcesManager.get().unlockBuild(build);
     }
 
     @Override
     public void onDeleted(Run<?, ?> build) {
         // Skip unlocking for multiple configuration projects,
         // only the child jobs will actually unlock resources.
-        if (build instanceof MatrixBuild) return;
-        LockableResourcesManager lrm = LockableResourcesManager.get();
-        synchronized (lrm.syncResources) {
-            List<LockableResource> required = lrm.getResourcesFromBuild(build);
-            if (!required.isEmpty()) {
-                lrm.unlock(required, build);
-                LOGGER.warning(build.getFullDisplayName()
-                        + " released lock on "
-                        + required
-                        + ", because the build has been deleted.");
-            }
+        if (build.getClass().getName().equals("hudson.matrix.MatrixBuild")) {
+            return;
         }
+        LOGGER.info(build.getFullDisplayName());
+        LockableResourcesManager.get().unlockBuild(build);
     }
 }

@@ -2,16 +2,15 @@ package org.jenkins.plugins.lockableresources;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.hasEntry;
-import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assume.assumeFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import com.google.common.collect.ImmutableMap;
-import hudson.Functions;
 import hudson.model.Result;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CyclicBarrier;
 import java.util.logging.Logger;
 import net.sf.json.JSONObject;
@@ -20,24 +19,27 @@ import org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
 import org.jenkinsci.plugins.workflow.job.WorkflowRun;
 import org.jenkinsci.plugins.workflow.test.steps.SemaphoreStep;
-import org.junit.Rule;
-import org.junit.Test;
+import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.Issue;
 import org.jvnet.hudson.test.JenkinsRule;
+import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 import org.jvnet.hudson.test.recipes.WithPlugin;
 
-public class LockStepTest extends LockStepTestBase {
+@WithJenkins
+class LockStepTest extends LockStepTestBase {
 
     private static final Logger LOGGER = Logger.getLogger(LockStepTest.class.getName());
 
-    @Rule
-    public JenkinsRule j = new JenkinsRule();
-
     @Test
-    public void autoCreateResource() throws Exception {
+    void autoCreateResource(JenkinsRule j) throws Exception {
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock('resource1') {\n" + "	echo 'Resource locked'\n" + "}\n" + "echo 'Finish'", true));
+                """
+                lock('resource1') {
+                    echo 'Resource locked'
+                }
+                echo 'Finish'""",
+                true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         j.assertBuildStatusSuccess(j.waitForCompletion(b1));
         j.assertLogContains("Resource [resource1] did not exist. Created.", b1);
@@ -46,24 +48,108 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    public void lockNothing() throws Exception {
-        WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
-        p.setDefinition(
-                new CpsFlowDefinition("lock() {\n" + "  echo 'Nothing locked.'\n" + "}\n" + "echo 'Finish'", true));
-        WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
-        j.assertBuildStatus(Result.FAILURE, j.waitForCompletion(b1));
-        j.assertLogContains("Either resource label or resource name must be specified", b1);
+    void lockWithMixedParameters(JenkinsRule j) throws Exception {
+        LockableResourcesManager lrm = LockableResourcesManager.get();
+        lrm.setAllowEmptyOrNullValues(true);
+
+        WorkflowJob p = j.createProject(WorkflowJob.class, "p");
+        p.setDefinition(new CpsFlowDefinition(
+                """
+            timeout(time: 60, unit: 'SECONDS'){
+
+              echo ""
+              echo "----> Empty label"
+              echo ""
+              lock(label: '     ') {
+                echo 'Nothing is locked because label is empty.'
+              }
+
+              echo ""
+              echo "----> Empty label but resource"
+              echo ""
+              lock(label: '     ', resource: 'my-res') {
+                echo 'Label is empty but resource is set to "my-res" -> "my-res" has been created'
+              }
+
+              echo ""
+              echo "----> Unassigned/Undefined Label"
+              echo ""
+              catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+                lock(label: 'disko') {
+                  echo 'This should not be possible since no resource with label "disko" has been defined.'
+                }
+              }
+
+              echo ""
+              echo "----> Request resource and extra resource"
+              echo ""
+              lock(resource: 'my-res', extra: [[resource: 'other-res']]) {
+                echo 'Resources "my-res" and "other-res" are requested but need to be created first.'
+              }
+
+              echo ""
+              echo "----> Request resource and extra resouce"
+              echo ""
+              lock(resource: '   ', label: null, extra: [[resource: 'extra-res']]) {
+                echo 'Resource "extra-res" is requested but need to be created first.'
+              }
+            }
+            echo 'Finish'""",
+                true));
+        WorkflowRun b1 = Objects.requireNonNull(p.scheduleBuild2(0)).waitForStart();
+        j.assertBuildStatus(Result.SUCCESS, j.waitForCompletion(b1));
+        j.assertLogContains("Nothing is locked because label is empty.", b1);
+        j.assertLogContains("Label is empty but resource is set to \"my-res\" -> \"my-res\" has been created", b1);
+        j.assertLogNotContains(
+                "This should not be possible since no resource with label \"disko\" has been defined.", b1);
+        j.assertLogContains("Resources \"my-res\" and \"other-res\" are requested but need to be created first.", b1);
+        j.assertLogContains("Resource \"extra-res\" is requested but need to be created first.", b1);
     }
 
     @Test
-    public void lockWithLabel() throws Exception {
+    void lockWithLabel(JenkinsRule j) throws Exception {
+        LockableResourcesManager lrm = LockableResourcesManager.get();
+        lrm.setAllowEmptyOrNullValues(true);
+
+        lrm.createResourceWithLabel("resource1", "label1");
+        lrm.createResourceWithLabel("resource2", "label-with-spaces");
+        WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
+        p.setDefinition(new CpsFlowDefinition(
+                """
+                timeout(time: 60, unit: 'SECONDS'){
+                  lock(label: 'label1', variable: 'var') {
+                      echo "--> Resource locked: ${env.var}"
+                  }
+                  lock(label: ' label-with-spaces  ', variable: '    var_with_spaces ') {
+                      echo "--> Resource locked (with spaces): ${env.var_with_spaces}"
+                  }
+                }
+                echo 'Finish'""",
+                true));
+        WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
+        j.assertBuildStatusSuccess(j.waitForCompletion(b1));
+
+        j.assertLogContains("--> Resource locked: resource1", b1);
+        j.assertLogContains("Lock released on resource [Label: label1]", b1);
+        assertNotNull(lrm.fromName("resource1"));
+
+        j.assertLogContains("--> Resource locked (with spaces): resource2", b1);
+        j.assertLogContains("Lock released on resource [Label: label-with-spaces]", b1);
+        isPaused(b1, 2, 0);
+
+        assertNotNull(lrm.fromName("resource2"));
+    }
+
+    @Test
+    void lockRandomWithLabel(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', variable: 'var') {\n"
-                        + "	echo \"Resource locked: ${env.var}\"\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(label: 'label1', variable: 'var', resourceSelectStrategy: 'random') {
+                    echo "Resource locked: ${env.var}"
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         j.assertBuildStatusSuccess(j.waitForCompletion(b1));
@@ -75,32 +161,17 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    public void lockRandomWithLabel() throws Exception {
-        LockableResourcesManager.get().createResourceWithLabel("resource1", "label1");
-        WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
-        p.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', variable: 'var', resourceSelectStrategy: 'random') {\n"
-                        + "	echo \"Resource locked: ${env.var}\"\n"
-                        + "}\n"
-                        + "echo 'Finish'",
-                true));
-        WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
-        j.assertBuildStatusSuccess(j.waitForCompletion(b1));
-        j.assertLogContains("Lock released on resource [Label: label1]", b1);
-        j.assertLogContains("Resource locked: resource1", b1);
-        isPaused(b1, 1, 0);
-
-        assertNotNull(LockableResourcesManager.get().fromName("resource1"));
-    }
-
-    @Test
-    public void lockOrderLabel() throws Exception {
+    void lockOrderLabel(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label1");
         LockableResourcesManager.get().createResourceWithLabel("resource2", "label1");
         LockableResourcesManager.get().createResourceWithLabel("resource3", "label1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', quantity: 2) {\n" + "	semaphore 'wait-inside'\n" + "}\n" + "echo 'Finish'",
+                """
+                lock(label: 'label1', quantity: 2) {
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         SemaphoreStep.waitForStart("wait-inside/1", b1);
@@ -140,13 +211,17 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    public void lockOrderLabelQuantity() throws Exception {
+    void lockOrderLabelQuantity(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label1");
         LockableResourcesManager.get().createResourceWithLabel("resource2", "label1");
         LockableResourcesManager.get().createResourceWithLabel("resource3", "label1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', quantity: 2) {\n" + "	semaphore 'wait-inside'\n" + "}\n" + "echo 'Finish'",
+                """
+                lock(label: 'label1', quantity: 2) {
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         SemaphoreStep.waitForStart("wait-inside/1", b1);
@@ -159,10 +234,11 @@ public class LockStepTest extends LockStepTestBase {
 
         WorkflowJob p3 = j.jenkins.createProject(WorkflowJob.class, "p3");
         p3.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', quantity: 1) {\n"
-                        + "	semaphore 'wait-inside-quantity1'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(label: 'label1', quantity: 1) {
+                    semaphore 'wait-inside-quantity1'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b3 = p3.scheduleBuild2(0).waitForStart();
         // While 2 continues waiting, 3 can continue directly
@@ -192,13 +268,18 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    public void lockOrderLabelQuantityFreedResources() throws Exception {
+    void lockOrderLabelQuantityFreedResources(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label1");
         LockableResourcesManager.get().createResourceWithLabel("resource2", "label1");
         LockableResourcesManager.get().createResourceWithLabel("resource3", "label1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1') {\n" + "	semaphore 'wait-inside'\n" + "}\n" + "echo 'Finish'", true));
+                """
+                lock(label: 'label1') {
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
+                true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         SemaphoreStep.waitForStart("wait-inside/1", b1);
 
@@ -207,10 +288,11 @@ public class LockStepTest extends LockStepTestBase {
 
         WorkflowJob p2 = j.jenkins.createProject(WorkflowJob.class, "p2");
         p2.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', quantity: 2) {\n"
-                        + "	semaphore 'wait-inside-quantity2'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(label: 'label1', quantity: 2) {
+                    semaphore 'wait-inside-quantity2'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b2 = p2.scheduleBuild2(0).waitForStart();
         // Ensure that b2 reaches the lock before b3
@@ -220,10 +302,11 @@ public class LockStepTest extends LockStepTestBase {
 
         WorkflowJob p3 = j.jenkins.createProject(WorkflowJob.class, "p3");
         p3.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', quantity: 1) {\n"
-                        + "	semaphore 'wait-inside-quantity1'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(label: 'label1', quantity: 1) {
+                    semaphore 'wait-inside-quantity1'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b3 = p3.scheduleBuild2(0).waitForStart();
         j.waitForMessage("[Label: label1, Quantity: 1] is not free, waiting for execution ...", b3);
@@ -255,11 +338,16 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    public void lockOrder() throws Exception {
+    void lockOrder(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResource("resource1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock('resource1') {\n" + "	semaphore 'wait-inside'\n" + "}\n" + "echo 'Finish'", true));
+                """
+                lock('resource1') {
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
+                true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         SemaphoreStep.waitForStart("wait-inside/1", b1);
 
@@ -292,14 +380,15 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    public void lockInverseOrder() throws Exception {
+    void lockInverseOrder(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', inversePrecedence: true) {\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1', inversePrecedence: true) {
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         SemaphoreStep.waitForStart("wait-inside/1", b1);
@@ -346,7 +435,7 @@ public class LockStepTest extends LockStepTestBase {
       expected lock order: j1 -> j5 -> j3 -> j2 -> j4 -> j6
     */
     @Issue("GITHUB-560")
-    public void lockInverseOrder2() throws Exception {
+    void lockInverseOrder2(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
 
@@ -354,11 +443,12 @@ public class LockStepTest extends LockStepTestBase {
         00:01      | j1  | resource1 | false
         */
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', inversePrecedence: false) {\n"
-                        + "     echo 'locked 1'\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1', inversePrecedence: false) {
+                     echo 'locked 1'
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         SemaphoreStep.waitForStart("wait-inside/1", b1);
@@ -367,11 +457,12 @@ public class LockStepTest extends LockStepTestBase {
         00:02      | j2  | resource1 | false
         */
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', inversePrecedence: false) {\n"
-                        + "     echo 'locked 2'\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1', inversePrecedence: false) {
+                     echo 'locked 2'
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b2 = p.scheduleBuild2(0).waitForStart();
         // Ensure that b2 reaches the lock before b3
@@ -381,11 +472,12 @@ public class LockStepTest extends LockStepTestBase {
         00:03      | j3  | resource1 | true
         */
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', inversePrecedence: true) {\n"
-                        + "     echo 'locked 3'\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1', inversePrecedence: true) {
+                     echo 'locked 3'
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b3 = p.scheduleBuild2(0).waitForStart();
         // Ensure that b3 reaches the lock before b4
@@ -395,11 +487,12 @@ public class LockStepTest extends LockStepTestBase {
         00:04      | j4  | resource1 | false
         */
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', inversePrecedence: false) {\n"
-                        + "     echo 'locked 4'\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1', inversePrecedence: false) {
+                     echo 'locked 4'
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b4 = p.scheduleBuild2(0).waitForStart();
         // Ensure that b4 reaches the lock before b4
@@ -409,11 +502,12 @@ public class LockStepTest extends LockStepTestBase {
         00:05      | j5  | resource1 | true
         */
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', inversePrecedence: true) {\n"
-                        + "     echo 'locked 5'\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1', inversePrecedence: true) {
+                     echo 'locked 5'
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b5 = p.scheduleBuild2(0).waitForStart();
         // Ensure that b5 reaches the lock before b6
@@ -423,11 +517,12 @@ public class LockStepTest extends LockStepTestBase {
         00:06      | j6  | resource1 | false
         */
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', inversePrecedence: false) {\n"
-                        + "     echo 'locked 6'\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1', inversePrecedence: false) {
+                     echo 'locked 6'
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b6 = p.scheduleBuild2(0).waitForStart();
         // Ensure that b6 reaches the lock
@@ -498,8 +593,6 @@ public class LockStepTest extends LockStepTestBase {
         j.assertBuildStatusSuccess(j.waitForCompletion(b6));
     }
 
-    @Test
-    @Issue("GITHUB-560")
     /**
      * start time | job | resource  | priority
      * ------     |---  |---        |---
@@ -512,72 +605,80 @@ public class LockStepTest extends LockStepTestBase {
      *
      * expected lock order: j1 -> j6 -> j4 -> j2 -> j3 -> j5
      */
-    public void lockWithPrio() throws Exception {
+    @Test
+    @Issue("GITHUB-560")
+    void lockWithPrio(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
 
         // just dummy build to acquire lock
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', priority: 0) {\n"
-                        + "     echo 'locked 1'\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1', priority: 0) {
+                     echo 'locked 1'
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         SemaphoreStep.waitForStart("wait-inside/1", b1);
 
         // build with default priority
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1') {\n"
-                        + "     echo 'locked 2'\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1') {
+                     echo 'locked 2'
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b2 = p.scheduleBuild2(0).waitForStart();
         j.waitForMessage("[resource1] is locked by build " + b1.getFullDisplayName(), b2);
 
         // build with negative prio
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', priority: -1) {\n"
-                        + "     echo 'locked 3'\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1', priority: -1) {
+                     echo 'locked 3'
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b3 = p.scheduleBuild2(0).waitForStart();
         j.waitForMessage("[resource1] is locked by build " + b1.getFullDisplayName(), b3);
 
         // build with positive (low) prio
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', priority: 10) {\n"
-                        + "     echo 'locked 4'\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1', priority: 10) {
+                     echo 'locked 4'
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b4 = p.scheduleBuild2(0).waitForStart();
         j.waitForMessage("[resource1] is locked by build " + b1.getFullDisplayName(), b4);
 
         // build with negative (lowest) prio
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', priority: -2) {\n"
-                        + "     echo 'locked 5'\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1', priority: -2) {
+                     echo 'locked 5'
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b5 = p.scheduleBuild2(0).waitForStart();
         j.waitForMessage("[resource1] is locked by build " + b1.getFullDisplayName(), b5);
 
         // build with positive (highest) prio
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', priority: 100) {\n"
-                        + "     echo 'locked 6'\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1', priority: 100) {
+                     echo 'locked 6'
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b6 = p.scheduleBuild2(0).waitForStart();
         j.waitForMessage("[resource1] is locked by build " + b1.getFullDisplayName(), b6);
@@ -648,19 +749,21 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    public void parallelLock() throws Exception {
+    void parallelLock(JenkinsRule j) throws Exception {
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "parallel a: {\n"
-                        + "	semaphore 'before-a'\n"
-                        + "	lock('resource1') {\n"
-                        + "		semaphore 'inside-a'\n"
-                        + "	}\n"
-                        + "}, b: {\n"
-                        + "	lock('resource1') {\n"
-                        + "		semaphore 'wait-b'\n"
-                        + "	}\n"
-                        + "}\n",
+                """
+                parallel a: {
+                    semaphore 'before-a'
+                    lock('resource1') {
+                        semaphore 'inside-a'
+                    }
+                }, b: {
+                    lock('resource1') {
+                        semaphore 'wait-b'
+                    }
+                }
+                """,
                 true));
 
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
@@ -684,63 +787,47 @@ public class LockStepTest extends LockStepTestBase {
         assertNull(LockableResourcesManager.get().fromName("resource1"));
     }
 
-    /* TODO: This test does not run on Windows. Before wasting another afternoon trying to fix this, I'd suggest watching
-     * a good movie instead. If you really want to try your luck, here are some pointers:
-     * - Windows doesn't like to delete files that are currently in use
-     * - When deleting a running pipeline job, the listener keeps its logfile open
-     * This has the potential to fail at two points:
-     * - Right when deleting the run: Jenkins tries to remove the run directory, which contains the open log file
-     * - After the test, on cleanup, the jenkins test harness tries to remove the complete Jenkins data directory
-     * Things already tried: Getting a handle on the listener and closing its logfile.
-     * Stupid idea: Implement a JEP-210 extension, which keeps log files in memory...
-     */
-    @Issue("JENKINS-36479")
     @Test
-    public void deleteRunningBuildNewBuildClearsLock() throws Exception {
-        assumeFalse(Functions.isWindows());
+    void parallelLockWithSpaces(JenkinsRule j) throws Exception {
+        WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
+        p.setDefinition(new CpsFlowDefinition(
+                """
+                parallel a: {
+                    semaphore 'before-a'
+                    lock('    resource1 ') {
+                        semaphore 'inside-a'
+                    }
+                }, b: {
+                    lock(' resource1   ') {
+                        semaphore 'wait-b'
+                    }
+                }
+                """,
+                true));
 
-        LockableResourcesManager.get().createResource("resource1");
+        WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
+        SemaphoreStep.waitForStart("wait-b/1", b1);
+        SemaphoreStep.waitForStart("before-a/1", b1);
+        // both messages are in the log because branch b acquired the lock and branch a is waiting to
+        // lock
+        j.waitForMessage("Trying to acquire lock on [Resource: resource1]", b1);
+        SemaphoreStep.success("before-a/1", null);
+        j.waitForMessage("[resource1] is locked by build " + b1.getFullDisplayName(), b1);
+        isPaused(b1, 2, 1);
 
-        WorkflowJob p1 = j.jenkins.createProject(WorkflowJob.class, "p");
-        p1.setDefinition(new CpsFlowDefinition("lock('resource1') { echo 'locked!'; semaphore 'wait-inside' }", true));
-        WorkflowRun b1 = p1.scheduleBuild2(0).waitForStart();
-        j.waitForMessage("locked!", b1);
-        SemaphoreStep.waitForStart("wait-inside/1", b1);
+        SemaphoreStep.success("wait-b/1", null);
 
-        WorkflowJob p2 = j.jenkins.createProject(WorkflowJob.class, "p2");
-        p2.setDefinition(new CpsFlowDefinition("lock('resource1') {\n" + "  semaphore 'wait-inside'\n" + "}", true));
-        WorkflowRun b2 = p2.scheduleBuild2(0).waitForStart();
-        // Make sure that b2 is blocked on b1's lock.
-        j.waitForMessage("[resource1] is locked by build " + b1.getFullDisplayName(), b2);
-        isPaused(b2, 1, 1);
+        j.waitForMessage("Trying to acquire lock on [Resource: resource1]", b1);
+        SemaphoreStep.waitForStart("inside-a/1", b1);
+        isPaused(b1, 2, 0);
+        SemaphoreStep.success("inside-a/1", null);
 
-        // Now b2 is still sitting waiting for a lock. Create b3 and launch it to verify order of
-        // unlock.
-        WorkflowJob p3 = j.jenkins.createProject(WorkflowJob.class, "p3");
-        p3.setDefinition(new CpsFlowDefinition("lock('resource1') {\n" + "  semaphore 'wait-inside'\n" + "}", true));
-        WorkflowRun b3 = p3.scheduleBuild2(0).waitForStart();
-        j.waitForMessage("[resource1] is locked by build " + b1.getFullDisplayName(), b3);
-        isPaused(b3, 1, 1);
-
-        b1.delete();
-
-        // Verify that b2 gets the lock.
-        j.waitForMessage("Trying to acquire lock on [Resource: resource1]", b2);
-        SemaphoreStep.success("wait-inside/2", b2);
-        // Verify that b2 releases the lock and finishes successfully.
-        j.waitForMessage("Lock released on resource [Resource: resource1]", b2);
-        j.assertBuildStatusSuccess(j.waitForCompletion(b2));
-        isPaused(b2, 1, 0);
-
-        // Now b3 should get the lock and do its thing.
-        j.waitForMessage("Trying to acquire lock on [Resource: resource1]", b3);
-        SemaphoreStep.success("wait-inside/3", b3);
-        j.assertBuildStatusSuccess(j.waitForCompletion(b3));
-        isPaused(b3, 1, 0);
+        j.assertBuildStatusSuccess(j.waitForCompletion(b1));
+        assertNull(LockableResourcesManager.get().fromName("resource1"));
     }
 
     @Test
-    public void unlockButtonWithWaitingRuns() throws Exception {
+    void unlockButtonWithWaitingRuns(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResource("resource1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition("lock('resource1') { semaphore('wait-inside') }", true));
@@ -751,7 +838,7 @@ public class LockStepTest extends LockStepTestBase {
             WorkflowRun rNext = p.scheduleBuild2(0).waitForStart();
             LOGGER.info("start build " + rNext);
             if (prevBuild != null) {
-                LOGGER.info("" + rNext + " waits for locked by " + prevBuild);
+                LOGGER.info(rNext + " waits for locked by " + prevBuild);
                 j.waitForMessage("[resource1] is locked by build " + prevBuild.getFullDisplayName(), rNext);
                 LOGGER.info("is paused " + rNext);
                 isPaused(rNext, 1, 1);
@@ -759,34 +846,42 @@ public class LockStepTest extends LockStepTestBase {
                 testHelpers.clickButton("unlock", "resource1");
             }
 
+            LOGGER.info("wait for 1 " + rNext);
             j.waitForMessage("Trying to acquire lock on [Resource: resource1]", rNext);
+
+            LOGGER.info("wait sem 1 " + rNext);
             SemaphoreStep.waitForStart("wait-inside/" + (i + 1), rNext);
+            LOGGER.info("is paused 1 " + rNext);
             isPaused(rNext, 1, 0);
 
             if (prevBuild != null) {
+                LOGGER.info("wait sem 2" + rNext);
                 SemaphoreStep.success("wait-inside/" + i, null);
                 j.assertBuildStatusSuccess(j.waitForCompletion(prevBuild));
             }
             prevBuild = rNext;
         }
+        LOGGER.info("wait sem 3");
         SemaphoreStep.success("wait-inside/3", null);
         j.assertBuildStatusSuccess(j.waitForCompletion(prevBuild));
     }
 
     @Issue("JENKINS-40879")
     @Test
-    public void parallelLockRelease() throws Exception {
+    void parallelLockRelease(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResource("resource1");
         LockableResourcesManager.get().createResource("resource2");
         WorkflowJob job = j.jenkins.createProject(WorkflowJob.class, "j");
         job.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1') {\n"
-                        + "    semaphore 'wait-inside-1'\n"
-                        + "}\n"
-                        + "lock(resource: 'resource2') { \n"
-                        + "    echo 'Entering semaphore now'\n"
-                        + "    semaphore 'wait-inside-2'\n"
-                        + "}\n",
+                """
+                lock(resource: 'resource1') {
+                    semaphore 'wait-inside-1'
+                }
+                lock(resource: 'resource2') {\s
+                    echo 'Entering semaphore now'
+                    semaphore 'wait-inside-2'
+                }
+                """,
                 true));
 
         List<WorkflowRun> nextRuns = new ArrayList<>();
@@ -805,10 +900,10 @@ public class LockStepTest extends LockStepTestBase {
             toUnlock = rNext;
         }
         SemaphoreStep.success("wait-inside-1/" + nextRuns.size(), null);
-        waitAndClear(1, nextRuns);
+        waitAndClear(j, 1, nextRuns);
     }
 
-    private void waitAndClear(int semaphoreIndex, List<WorkflowRun> nextRuns) throws Exception {
+    private static void waitAndClear(JenkinsRule j, int semaphoreIndex, List<WorkflowRun> nextRuns) throws Exception {
         WorkflowRun toClear = nextRuns.get(0);
 
         LOGGER.info("Waiting for semaphore to start for " + toClear.getNumber());
@@ -830,23 +925,24 @@ public class LockStepTest extends LockStepTestBase {
         j.assertBuildStatusSuccess(j.waitForCompletion(toClear));
 
         if (!remainingRuns.isEmpty()) {
-            waitAndClear(semaphoreIndex + 1, remainingRuns);
+            waitAndClear(j, semaphoreIndex + 1, remainingRuns);
         }
     }
 
     @Test
     @WithPlugin("jobConfigHistory.hpi")
-    public void lockWithLabelConcurrent() throws Exception {
+    void lockWithLabelConcurrent(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label1");
         final WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "import java.util.Random; \n"
-                        + "Random random = new Random(0);\n"
-                        + "lock(label: 'label1') {\n"
-                        + "  echo 'Resource locked'\n"
-                        + "  sleep random.nextInt(10)*100\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                import java.util.Random;\s
+                Random random = new Random(0);
+                lock(label: 'label1') {
+                  echo 'Resource locked'
+                  sleep random.nextInt(10)*100
+                }
+                echo 'Finish'""",
                 true));
         final CyclicBarrier barrier = new CyclicBarrier(51);
         for (int i = 0; i < 50; i++) {
@@ -865,28 +961,39 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    public void lockMultipleResources() throws Exception {
+    void lockMultipleResources(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResource("resource1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', extra: [[resource: 'resource2']]) {\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(resource: 'resource1', extra: [[resource: 'resource2']]) {
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         SemaphoreStep.waitForStart("wait-inside/1", b1);
 
         WorkflowJob p2 = j.jenkins.createProject(WorkflowJob.class, "p2");
         p2.setDefinition(new CpsFlowDefinition(
-                "lock('resource1') {\n" + "	semaphore 'wait-inside-p2'\n" + "}\n" + "echo 'Finish'", true));
+                """
+                lock('resource1') {
+                    semaphore 'wait-inside-p2'
+                }
+                echo 'Finish'""",
+                true));
         WorkflowRun b2 = p2.scheduleBuild2(0).waitForStart();
         j.waitForMessage("[resource1] is locked by build " + b1.getFullDisplayName(), b2);
         isPaused(b2, 1, 1);
 
         WorkflowJob p3 = j.jenkins.createProject(WorkflowJob.class, "p3");
         p3.setDefinition(new CpsFlowDefinition(
-                "lock('resource2') {\n" + "	semaphore 'wait-inside-p3'\n" + "}\n" + "echo 'Finish'", true));
+                """
+                lock('resource2') {
+                    semaphore 'wait-inside-p3'
+                }
+                echo 'Finish'""",
+                true));
         WorkflowRun b3 = p3.scheduleBuild2(0).waitForStart();
         j.waitForMessage("[resource2] is locked by build " + b1.getFullDisplayName(), b3);
         isPaused(b3, 1, 1);
@@ -912,30 +1019,41 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    public void lockWithLabelAndResource() throws Exception {
+    void lockWithLabelAndResource(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResource("resource1");
         LockableResourcesManager.get().createResourceWithLabel("resource2", "label1");
         LockableResourcesManager.get().createResourceWithLabel("resource3", "label1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', extra: [[resource: 'resource1']]) {\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(label: 'label1   ', extra: [[resource: ' resource1    ']]) {
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         SemaphoreStep.waitForStart("wait-inside/1", b1);
 
         WorkflowJob p2 = j.jenkins.createProject(WorkflowJob.class, "p2");
         p2.setDefinition(new CpsFlowDefinition(
-                "lock('resource1') {\n" + "	semaphore 'wait-inside-p2'\n" + "}\n" + "echo 'Finish'", true));
+                """
+                lock('    resource1 ') {
+                    semaphore 'wait-inside-p2'
+                }
+                echo 'Finish'""",
+                true));
         WorkflowRun b2 = p2.scheduleBuild2(0).waitForStart();
         j.waitForMessage("[resource1] is locked by build " + b1.getFullDisplayName(), b2);
         isPaused(b2, 1, 1);
 
         WorkflowJob p3 = j.jenkins.createProject(WorkflowJob.class, "p3");
         p3.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1') {\n" + "	semaphore 'wait-inside-p3'\n" + "}\n" + "echo 'Finish'", true));
+                """
+                lock(label: '   label1') {
+                    semaphore 'wait-inside-p3'
+                }
+                echo 'Finish'""",
+                true));
         WorkflowRun b3 = p3.scheduleBuild2(0).waitForStart();
         j.waitForMessage("[Label: label1] is not free, waiting for execution ...", b3);
         isPaused(b3, 1, 1);
@@ -961,16 +1079,17 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    public void lockWithLabelAndLabeledResource() throws Exception {
+    void lockWithLabelAndLabeledResource(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label1");
         LockableResourcesManager.get().createResourceWithLabel("resource2", "label1");
         LockableResourcesManager.get().createResourceWithLabel("resource3", "label1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', extra: [[resource: 'resource1']]) {\n"
-                        + "	semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(label: 'label1', extra: [[resource: 'resource1']]) {
+                    semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
 
@@ -980,14 +1099,24 @@ public class LockStepTest extends LockStepTestBase {
 
         WorkflowJob p2 = j.jenkins.createProject(WorkflowJob.class, "p2");
         p2.setDefinition(new CpsFlowDefinition(
-                "lock('resource1') {\n" + "	semaphore 'wait-inside-p2'\n" + "}\n" + "echo 'Finish'", true));
+                """
+                lock('resource1') {
+                    semaphore 'wait-inside-p2'
+                }
+                echo 'Finish'""",
+                true));
         WorkflowRun b2 = p2.scheduleBuild2(0).waitForStart();
         j.waitForMessage("[resource1] is locked by build " + b1.getFullDisplayName(), b2);
         isPaused(b2, 1, 1);
 
         WorkflowJob p3 = j.jenkins.createProject(WorkflowJob.class, "p3");
         p3.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1') {\n" + "	semaphore 'wait-inside-p3'\n" + "}\n" + "echo 'Finish'", true));
+                """
+                lock(label: 'label1') {
+                    semaphore 'wait-inside-p3'
+                }
+                echo 'Finish'""",
+                true));
         WorkflowRun b3 = p3.scheduleBuild2(0).waitForStart();
         j.waitForMessage("[Label: label1] is not free, waiting for execution ...", b3);
         isPaused(b3, 1, 1);
@@ -1016,20 +1145,21 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    public void lockWithLabelAndLabeledResourceQuantity() throws Exception {
+    void lockWithLabelAndLabeledResourceQuantity(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label1");
         LockableResourcesManager.get().createResourceWithLabel("resource2", "label1");
         LockableResourcesManager.get().createResourceWithLabel("resource3", "label1");
         LockableResourcesManager.get().createResourceWithLabel("resource4", "label1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(variable: 'var', extra: [[resource: 'resource4'], [resource: 'resource2'], "
-                        + "[label: 'label1', quantity: 2]]) {\n"
-                        + "  def lockedResources = env.var.split(',').sort()\n"
-                        + "  echo \"Resources locked: ${lockedResources}\"\n"
-                        + "  semaphore 'wait-inside'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(variable: 'var', extra: [[resource: 'resource4'], [resource: 'resource2'], \
+                [label: 'label1', quantity: 2]]) {
+                  def lockedResources = env.var.split(',').sort()
+                  echo "Resources locked: ${lockedResources}"
+                  semaphore 'wait-inside'
+                }
+                echo 'Finish'""",
                 true));
         // #1 should lock as few resources as possible
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
@@ -1040,12 +1170,13 @@ public class LockStepTest extends LockStepTestBase {
 
         WorkflowJob p2 = j.jenkins.createProject(WorkflowJob.class, "p2");
         p2.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', variable: 'var', quantity: 3) {\n"
-                        + "	def lockedResources = env.var.split(',').sort()\n"
-                        + "	echo \"Resources locked: ${lockedResources}\"\n"
-                        + "	semaphore 'wait-inside-quantity3'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(label: 'label1', variable: 'var', quantity: 3) {
+                    def lockedResources = env.var.split(',').sort()
+                    echo "Resources locked: ${lockedResources}"
+                    semaphore 'wait-inside-quantity3'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b2 = p2.scheduleBuild2(0).waitForStart();
         j.waitForMessage("[Label: label1, Quantity: 3] is not free, waiting for execution ...", b2);
@@ -1054,12 +1185,13 @@ public class LockStepTest extends LockStepTestBase {
 
         WorkflowJob p3 = j.jenkins.createProject(WorkflowJob.class, "p3");
         p3.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', variable: 'var', quantity: 2) {\n"
-                        + "	def lockedResources = env.var.split(',').sort()\n"
-                        + "	echo \"Resources locked: ${lockedResources}\"\n"
-                        + "	semaphore 'wait-inside-quantity2'\n"
-                        + "}\n"
-                        + "echo 'Finish'",
+                """
+                lock(label: 'label1', variable: 'var', quantity: 2) {
+                    def lockedResources = env.var.split(',').sort()
+                    echo "Resources locked: ${lockedResources}"
+                    semaphore 'wait-inside-quantity2'
+                }
+                echo 'Finish'""",
                 true));
         WorkflowRun b3 = p3.scheduleBuild2(0).waitForStart();
         // While 2 continues waiting, 3 can continue directly
@@ -1096,18 +1228,18 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    // @Issue("JENKINS-XXXXX")
-    public void multipleLocksFillVariables() throws Exception {
+    void multipleLocksFillVariables(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label1");
         LockableResourcesManager.get().createResourceWithLabel("resource2", "label1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', variable: 'someVar', quantity: 2) {\n"
-                        + "  echo \"VAR IS ${env.someVar.split(',').sort()}\"\n"
-                        + "  echo \"VAR0or1 IS $env.someVar0\"\n"
-                        + "  echo \"VAR0or1 IS $env.someVar1\"\n"
-                        + "  echo \"VAR2 IS $env.someVar2\"\n"
-                        + "}",
+                """
+                lock(label: 'label1', variable: 'someVar', quantity: 2) {
+                  echo "VAR IS ${env.someVar.split(',').sort()}"
+                  echo "VAR0or1 IS $env.someVar0"
+                  echo "VAR0or1 IS $env.someVar1"
+                  echo "VAR2 IS $env.someVar2"
+                }""",
                 true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         j.assertBuildStatusSuccess(j.waitForCompletion(b1));
@@ -1120,8 +1252,7 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    // @Issue("JENKINS-XXXXX")
-    public void locksInVariablesAreInTheRequestedOrder() throws Exception {
+    void locksInVariablesAreInTheRequestedOrder(JenkinsRule j) throws Exception {
         List<String> extras = new ArrayList<>();
         List<String> eachVar = new ArrayList<>();
         for (int i = 0; i < 100; ++i) {
@@ -1163,21 +1294,26 @@ public class LockStepTest extends LockStepTestBase {
 
     @Test
     @Issue("JENKINS-50176")
-    public void lockWithLabelFillsVariable() throws Exception {
+    void lockWithLabelFillsVariable(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', variable: 'someVar') {\n"
-                        + "  semaphore 'wait-inside'\n"
-                        + "  echo \"VAR IS $env.someVar\"\n"
-                        + "}",
+                """
+                lock(label: 'label1', variable: 'someVar') {
+                  semaphore 'wait-inside'
+                  echo "VAR IS $env.someVar"
+                }""",
                 true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         SemaphoreStep.waitForStart("wait-inside/1", b1);
 
         WorkflowJob p2 = j.jenkins.createProject(WorkflowJob.class, "p2");
         p2.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', variable: 'someVar2') {\n" + "  echo \"VAR2 IS $env.someVar2\"\n" + "}", true));
+                """
+                lock(label: 'label1', variable: 'someVar2') {
+                  echo "VAR2 IS $env.someVar2"
+                }""",
+                true));
         WorkflowRun b2 = p2.scheduleBuild2(0).waitForStart();
         j.waitForMessage(", waiting for execution ...", b2);
         isPaused(b2, 1, 1);
@@ -1199,22 +1335,23 @@ public class LockStepTest extends LockStepTestBase {
 
     @Test
     @Issue("JENKINS-50176")
-    public void parallelLockWithLabelFillsVariable() throws Exception {
+    void parallelLockWithLabelFillsVariable(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "parallel p1: {\n"
-                        + "  lock(label: 'label1', variable: 'someVar') {\n"
-                        + "    semaphore 'wait-inside'\n"
-                        + "    echo \"VAR IS $env.someVar\"\n"
-                        + "  }\n"
-                        + "},\n"
-                        + "p2: {\n"
-                        + "  semaphore 'wait-outside'\n"
-                        + "  lock(label: 'label1', variable: 'someVar2') {\n"
-                        + "    echo \"VAR2 IS $env.someVar2\"\n"
-                        + "  }\n"
-                        + "}",
+                """
+                parallel p1: {
+                  lock(label: 'label1', variable: 'someVar') {
+                    semaphore 'wait-inside'
+                    echo "VAR IS $env.someVar"
+                  }
+                },
+                p2: {
+                  semaphore 'wait-outside'
+                  lock(label: 'label1', variable: 'someVar2') {
+                    echo "VAR2 IS $env.someVar2"
+                  }
+                }""",
                 true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         SemaphoreStep.waitForStart("wait-outside/1", b1);
@@ -1248,14 +1385,18 @@ public class LockStepTest extends LockStepTestBase {
 
     @Test
     @Issue("JENKINS-54541")
-    public void unreserveSetsVariable() throws Exception {
+    void unreserveSetsVariable(JenkinsRule j) throws Exception {
         LockableResourcesManager lm = LockableResourcesManager.get();
         lm.createResourceWithLabel("resource1", "label1");
         lm.reserve(Collections.singletonList(lm.fromName("resource1")), "test");
 
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', variable: 'someVar') {\n" + "  echo \"VAR IS $env.someVar\"\n" + "}", true));
+                """
+                lock(label: 'label1', variable: 'someVar') {
+                  echo "VAR IS $env.someVar"
+                }""",
+                true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
 
         j.waitForMessage(", waiting for execution ...", b1);
@@ -1267,8 +1408,7 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    // @Issue("JENKINS-XXXXX")
-    public void reserveInsideLockHonoured() throws Exception {
+    void reserveInsideLockHonoured(JenkinsRule j) throws Exception {
 
         // to see detailed lock causes
         System.setProperty(Constants.SYSTEM_PROPERTY_PRINT_BLOCKED_RESOURCE, "-1");
@@ -1431,7 +1571,7 @@ public class LockStepTest extends LockStepTestBase {
         // released later is unsettling.
         j.waitForMessage("Locked resource cause 1-4", b1);
         // Note: stage in test has a sleep(1) to reduce chances that
-        // this line is noticed in log although it is there AFTER 1-4:
+        // this line is noticed in log, although it is there AFTER 1-4:
         j.assertLogNotContains("Locked resource cause 2-2", b1);
         j.assertLogNotContains("Locked resource cause 2-3", b1);
         LOGGER.info("GOOD: Did not encounter Bug #1 " + "(parallel p2 gets the lock on a still-reserved resource)!");
@@ -1510,8 +1650,7 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    // @Issue("JENKINS-XXXXX")
-    public void setReservedByInsideLockHonoured() throws Exception {
+    void setReservedByInsideLockHonoured(JenkinsRule j) throws Exception {
         // Use-case is a job keeping the resource reserved so it can use
         // it in other stages and free it later, not all in one closure
         // Variant: directly using the LockableResource object
@@ -1617,7 +1756,7 @@ public class LockStepTest extends LockStepTestBase {
         // released later is unsettling.
         j.waitForMessage("Locked resource cause 1-4", b1);
         // Note: stage in test has a sleep(1) to reduce chances that
-        // this line is noticed in log although it is there AFTER 1-4:
+        // this line is noticed in log, although it is there AFTER 1-4:
         j.assertLogNotContains("Locked resource cause 2-2", b1);
         j.assertLogNotContains("Locked resource cause 2-3", b1);
         LOGGER.info("GOOD: Did not encounter Bug #1 " + "(parallel p2 gets the lock on a still-reserved resource)!");
@@ -1644,8 +1783,6 @@ public class LockStepTest extends LockStepTestBase {
             sawBug2a = true;
             LOGGER.info("Bug #2a (Parallel 2 did not start after Parallel 1 finished "
                     + "and resource later released) currently tolerated");
-            // LOGGER.info(t1.toString());
-            // throw t1;
         }
         if (!sawBug2a) {
             LOGGER.info("GOOD: Did not encounter Bug #2a "
@@ -1666,42 +1803,28 @@ public class LockStepTest extends LockStepTestBase {
             } catch (java.lang.AssertionError t2) {
                 sawBug2b = true;
                 LOGGER.info("Bug #2b (LRM required un-stucking) currently tolerated: " + line);
-                // LOGGER.info(t2.toString());
-                // throw t2;
             }
         }
         if (!sawBug2b) {
             LOGGER.info("GOOD: Did not encounter Bug #2b " + "(LRM required un-stucking)!");
         }
 
-        /*
-            j.assertLogContains("Locked resource cause 1-5: null", b1);
-            j.assertLogContains("Locked resource reservedBy 1-5: null", b1);
-            try {
-                j.assertLogNotContains("LRM seems stuck; trying to reserve/unreserve", b1);
-                j.assertLogNotContains("Secondary lock trick", b1);
-            } catch (java.lang.AssertionError t2) {
-                LOGGER.info("Bug #2b (LRM required un-stucking) currently tolerated");
-                //LOGGER.info(t2.toString());
-                // throw t2;
-            }
-        */
-
         j.waitForMessage("Locked resource cause 2-2", b1);
         j.assertLogContains("Locked resource cause 1-5", b1);
-
         j.assertLogContains(", waiting for execution ...", b1);
-
         j.assertBuildStatusSuccess(j.waitForCompletion(b1));
-
         j.assertLogContains("Survived the test", b1);
     }
 
     @Test
-    public void lockWithInvalidLabel() throws Exception {
+    void lockWithInvalidLabel(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
-        p.setDefinition(new CpsFlowDefinition("lock(label: 'invalidLabel') {\n" + "}\n", true));
+        p.setDefinition(new CpsFlowDefinition(
+                """
+            lock(label: 'invalidLabel') {
+            }
+            """, true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         j.assertBuildStatus(Result.FAILURE, j.waitForCompletion(b1));
         j.assertLogContains("The resource label does not exist: invalidLabel", b1);
@@ -1709,27 +1832,29 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    public void inversePrecedenceAndPriorityAreSet() throws Exception {
+    void inversePrecedenceAndPriorityAreSet(JenkinsRule j) throws Exception {
         LockableResourcesManager.get().createResourceWithLabel("resource1", "label1");
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', inversePrecedence: true, priority: -1000000000, resourceSelectStrategy: '') {}",
-                true));
+                "lock(label: 'label1', inversePrecedence: true, priority: -1000000000) {}", true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         j.assertBuildStatus(Result.FAILURE, j.waitForCompletion(b1));
         j.assertLogContains("The \"inverse precedence\" option is not compatible with \"queue priority\" option!", b1);
-        isPaused(b1, 0, 0);
     }
 
     @Test
-    public void skipIfLocked() throws Exception {
+    void skipIfLocked(JenkinsRule j) throws Exception {
         LockableResourcesManager lm = LockableResourcesManager.get();
         lm.createResourceWithLabel("resource1", "label1");
         lm.reserve(Collections.singletonList(lm.fromName("resource1")), "test");
 
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(resource: 'resource1', skipIfLocked: true) {\n" + "  echo 'Running body'\n" + "}", true));
+                """
+                lock(resource: 'resource1', skipIfLocked: true) {
+                  echo 'Running body'
+                }""",
+                true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         j.assertBuildStatusSuccess(j.waitForCompletion(b1));
         // check: The resource [resource1] is reserved by test at Sep 1, 2023, 8:29 PM, skipping
@@ -1740,19 +1865,19 @@ public class LockStepTest extends LockStepTestBase {
     }
 
     @Test
-    // @Issue("JENKINS-XXXXX")
-    public void multipleLocksFillVariablesWithProperties() throws Exception {
+    void multipleLocksFillVariablesWithProperties(JenkinsRule j) throws Exception {
         LockableResourcesManager.get()
                 .createResourceWithLabelAndProperties("resource1", "label1", ImmutableMap.of("MYKEY", "MYVAL1"));
         LockableResourcesManager.get()
                 .createResourceWithLabelAndProperties("resource2", "label1", ImmutableMap.of("MYKEY", "MYVAL2"));
         WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "p");
         p.setDefinition(new CpsFlowDefinition(
-                "lock(label: 'label1', variable: 'someVar', quantity: 2) {\n"
-                        + "  echo \"$env.someVar0 HAS MYKEY=$env.someVar0_MYKEY\"\n"
-                        + "  echo \"$env.someVar1 HAS MYKEY=$env.someVar1_MYKEY\"\n"
-                        + "  echo \"$env.someVar2 HAS MYKEY=$env.someVar2_MYKEY\"\n"
-                        + "}",
+                """
+                lock(label: 'label1', variable: 'someVar', quantity: 2) {
+                  echo "$env.someVar0 HAS MYKEY=$env.someVar0_MYKEY"
+                  echo "$env.someVar1 HAS MYKEY=$env.someVar1_MYKEY"
+                  echo "$env.someVar2 HAS MYKEY=$env.someVar2_MYKEY"
+                }""",
                 true));
         WorkflowRun b1 = p.scheduleBuild2(0).waitForStart();
         j.assertBuildStatusSuccess(j.waitForCompletion(b1));

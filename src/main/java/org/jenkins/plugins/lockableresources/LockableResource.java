@@ -11,7 +11,6 @@ package org.jenkins.plugins.lockableresources;
 import static java.text.DateFormat.MEDIUM;
 import static java.text.DateFormat.SHORT;
 
-import com.infradna.tool.bridge_method_injector.WithBridgeMethods;
 import edu.umd.cs.findbugs.annotations.CheckForNull;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.Nullable;
@@ -19,7 +18,6 @@ import groovy.lang.Binding;
 import hudson.Extension;
 import hudson.Util;
 import hudson.console.ModelHyperlinkNote;
-import hudson.model.AbstractBuild;
 import hudson.model.AbstractDescribableImpl;
 import hudson.model.Descriptor;
 import hudson.model.Label;
@@ -38,12 +36,12 @@ import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import jenkins.model.Jenkins;
-import org.apache.commons.lang3.StringUtils;
 import org.jenkinsci.plugins.scriptsecurity.sandbox.groovy.SecureGroovyScript;
 import org.jenkinsci.plugins.workflow.steps.StepContext;
 import org.kohsuke.accmod.Restricted;
@@ -212,7 +210,7 @@ public class LockableResource extends AbstractDescribableImpl<LockableResource> 
 
     /**
      * Use getLabelsAsList instead todo This function is marked as deprecated but it is still used in
-     * tests ans jelly (config) files.
+     * tests and jelly (config) files.
      */
     @Deprecated
     @Exported
@@ -400,7 +398,7 @@ public class LockableResource extends AbstractDescribableImpl<LockableResource> 
      */
     @Restricted(NoExternalUse.class) // called by jelly
     public boolean isReservedByCurrentUser() {
-        return (this.reservedBy != null && StringUtils.equals(getUserName(), this.reservedBy));
+        return (this.reservedBy != null && Objects.equals(getUserName(), this.reservedBy));
     }
 
     @Exported
@@ -462,7 +460,7 @@ public class LockableResource extends AbstractDescribableImpl<LockableResource> 
 
     /**
      * Resolve the lock detailed cause for this resource.
-     * Note: this function is used in lock() step and not in the UI. Therefor
+     * Note: this function is used in lock() step and not in the UI. Therefore
      *       moving text into localization files does not make really sense.
      *
      * @return the lock cause or null if not locked
@@ -486,7 +484,6 @@ public class LockableResource extends AbstractDescribableImpl<LockableResource> 
         return null;
     }
 
-    @WithBridgeMethods(value = AbstractBuild.class, adapterMethod = "getAbstractBuild")
     public Run<?, ?> getBuild() {
         if (build == null && buildExternalizableId != null) {
             build = Run.fromExternalizableId(buildExternalizableId);
@@ -494,14 +491,18 @@ public class LockableResource extends AbstractDescribableImpl<LockableResource> 
         return build;
     }
 
+    // ---------------------------------------------------------------------------
     @Exported
     public String getBuildName() {
         if (getBuild() != null) return getBuild().getFullDisplayName();
         else return null;
     }
 
+    // ---------------------------------------------------------------------------
     public void setBuild(@Nullable Run<?, ?> lockedBy) {
+
         this.build = lockedBy;
+
         if (lockedBy != null) {
             this.buildExternalizableId = lockedBy.getExternalizableId();
             setReservedTimestamp(new Date());
@@ -588,7 +589,18 @@ public class LockableResource extends AbstractDescribableImpl<LockableResource> 
         if (sourceResource != null) {
             setReservedTimestamp(sourceResource.getReservedTimestamp());
             setNote(sourceResource.getNote());
+            setReservedBy(sourceResource.getReservedBy());
         }
+    }
+
+    /**
+     * Reset unconfigurable properties. Normally, called after "lockable resource" configuration
+     * change, to make sure that these fields are ignored if defined in CasC configuration file.
+     */
+    public void resetUnconfigurableProperties() {
+        setReservedBy(null);
+        setReservedTimestamp(null);
+        setNote("");
     }
 
     /**

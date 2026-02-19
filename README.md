@@ -5,7 +5,7 @@
 [![Jenkins Plugin Installs](https://img.shields.io/jenkins/plugin/i/lockable-resources.svg?color=blue)](https://plugins.jenkins.io/lockable-resources)
 [![Build Status](https://ci.jenkins.io/buildStatus/icon?job=Plugins%2Flockable-resources-plugin%2Fmaster)](https://ci.jenkins.io/job/Plugins/job/lockable-resources-plugin/job/master/)
 [![GitHub license](https://img.shields.io/github/license/jenkinsci/lockable-resources-plugin.svg)](https://github.com/jenkinsci/lockable-resources-plugin/blob/master/LICENSE.txt)
-[![Maintenance](https://img.shields.io/maintenance/yes/2023.svg)](https://github.com/jenkinsci/lockable-resources-plugin)
+[![Maintenance](https://img.shields.io/maintenance/yes/2025.svg)](https://github.com/jenkinsci/lockable-resources-plugin)
 [![Crowdin](https://badges.crowdin.net/e/656dcffac5a09ad0fbdedcb430af1904/localized.svg)](https://jenkins.crowdin.com/lockable-resources-plugin)
 [![Join the chat at https://gitter.im/jenkinsci/lockable-resources](https://badges.gitter.im/jenkinsci/lockable-resources.svg)](https://gitter.im/jenkinsci/lockable-resources?utm_source=badge&utm_medium=badge&utm_campaign=pr-badge&utm_content=badge)
 
@@ -19,7 +19,7 @@ which is already locked, it will wait for the resource to be free.
 “Open source” does not mean “includes free support”
 
 You can support the contributor and buy him a coffee.
-[![coffee](https://www.buymeacoffee.com/assets/img/custom_images/black_img.png)](https://www.buymeacoffee.com/mpokornyetm) 
+[![coffee](https://www.buymeacoffee.com/assets/img/custom_images/black_img.png)](https://www.buymeacoffee.com/mpokornyetm)
 Every second invested in an open-source project is a second you can't invest in your own family / friends / hobby.
 That`s the reason, why supporting the contributors is so important.
 
@@ -101,6 +101,8 @@ pipeline {
 }
 ```
 
+Setting `quantity` to `null`, `0` or a smaller number, all available resources of that label are locked at once.
+
 #### Take first position in queue
 
 ```groovy
@@ -147,7 +149,7 @@ lock(resource: 'staging-server', priority: 10) {
 
   Resulting lock order: j1 -> j6 -> j4 -> j2 -> j3 -> j5
 
-#### Resolve a variable configured with the resource name and properties 
+#### Resolve a variable configured with the resource name and properties
 
 ```groovy
 lock(label: 'some_resource', variable: 'LOCKED_RESOURCE') {
@@ -305,7 +307,6 @@ unclassified:
       - name: "S7_1200_1"
         description: "S7 PLC model 1200"
         labels: "plc:S7 model:1200"
-        reservedBy: "Reserved due maintenance window"
       - name: "S7_1200_2"
         labels: "plc:S7 model:1200"
       - name: "Resource-with-properties"
@@ -314,7 +315,9 @@ unclassified:
             value: "Value"
 ```
 
-Properties *description*, *labels* and *reservedBy* are optional.
+Properties *description*, *labels* and *properties* are optional.
+
+Fields like *reservedBy*, *reservedTimestamp* or *note* are not supported, they will be ignored.
 
 ----
 
